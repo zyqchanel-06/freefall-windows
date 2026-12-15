@@ -52,9 +52,15 @@ VENDOR_CHOICES = [
 DEFAULTS: dict = {
     "provider": "openrouter:google/gemini-3.1-flash-lite",
     "decider": "openai:gpt-6-luna",
-    "stt": "openai:gpt-4o-mini-transcribe",
-    "voice": False,
+    "stt": "windows:zh-CN",  # offline Windows speech, no key needed
+    "voice": False,  # push-to-talk: hold Ctrl+Alt+Space to speak
     "base_url": "",  # empty: the vendor's default address (or localhost for openai-compatible)
+    "mode": "dry",  # dry | background | drive | guide
+    "private": False,  # capture and act only in the target window
+    "target_hwnd": 0,
+    "target_title": "",
+    "live_provider": "gemini-live:gemini-4-live",  # Gemini Live / OpenAI Realtime spec
+    "overlay": True,  # companion cursor and Guide ink on screen
 }
 
 
@@ -83,8 +89,17 @@ def load_settings() -> dict:
         return data
     if isinstance(raw, dict):
         for key, default in DEFAULTS.items():
-            if key in raw and isinstance(raw[key], type(default)):
-                data[key] = raw[key]
+            if key not in raw:
+                continue
+            value = raw[key]
+            if type(default) is bool:
+                if type(value) is bool:
+                    data[key] = value
+            elif isinstance(default, int):
+                if isinstance(value, int) and not isinstance(value, bool):
+                    data[key] = value
+            elif isinstance(value, type(default)):
+                data[key] = value
     return data
 
 
@@ -106,11 +121,18 @@ def _blob_in(data: bytes):
     return _DataBlob(len(data), ctypes.cast(buf, ctypes.POINTER(ctypes.c_char))), buf
 
 
+_KERNEL32 = None
+if sys.platform == "win32":
+    _KERNEL32 = ctypes.WinDLL("kernel32")
+    _KERNEL32.LocalFree.argtypes = [ctypes.c_void_p]
+    _KERNEL32.LocalFree.restype = ctypes.c_void_p
+
+
 def _blob_out(blob: _DataBlob) -> bytes:
     try:
         return ctypes.string_at(blob.pbData, blob.cbData)
     finally:
-        ctypes.windll.kernel32.LocalFree(blob.pbData)
+        _KERNEL32.LocalFree(ctypes.cast(blob.pbData, ctypes.c_void_p))
 
 
 def _crypt(data: bytes, protect: bool) -> bytes:

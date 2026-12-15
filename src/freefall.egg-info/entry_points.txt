@@ -1,0 +1,2 @@
+[console_scripts]
+freefall = freefall.cli:main

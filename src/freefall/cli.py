@@ -62,7 +62,7 @@ def _key_vendor(spec: str) -> str | None:
         "openai-decisions": "openai", "decisions": "openai", "jev": "typesafe",
         "claude": "anthropic", "google": "gemini", "gemini-live": "gemini", "gemini-computer-use": "gemini",
         "openai-realtime": "openai", "realtime": "openai",
-        "qwen": "dashscope", "kimi": "moonshot", "glm": "zhipu",
+        "qwen": "dashscope", "qwen-omni": "dashscope", "kimi": "moonshot", "glm": "zhipu",
     }.get(vendor, vendor)
 
 

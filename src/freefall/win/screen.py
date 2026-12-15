@@ -107,6 +107,9 @@ def _print_window(hwnd: int, width: int, height: int) -> Image.Image:
         old = gdi32.SelectObject(hdc, bitmap)
         if not user32.PrintWindow(hwnd, hdc, PW_RENDERFULLCONTENT):
             raise OSError(ctypes.get_last_error() or 1, "PrintWindow failed")
+        # GetDIBits requires the bitmap NOT to be selected into a DC.
+        gdi32.SelectObject(hdc, old)
+        old = None
         header = _BitmapInfoHeader()
         header.biSize = ctypes.sizeof(_BitmapInfoHeader)
         header.biWidth = width
@@ -140,10 +143,58 @@ def _screen_grab(rect: tuple[int, int, int, int]) -> Image.Image:
 
 
 def _blank(img: Image.Image) -> bool:
-    """True for a uniform frame: the window printed nothing (GPU surface)."""
-    gray = img.convert("L").resize((16, 16))
+    """True for an all-black frame: the GPU surface printed nothing.
+
+    A uniform white (or any non-black) page is a valid window: an empty
+    Notepad or a blank browser tab prints white, not black. Only near-zero
+    output is treated as "PrintWindow did not render".
+    """
+    gray = img.convert("L")
     lo, hi = gray.getextrema()
-    return hi - lo <= 2
+    return hi <= 2
+
+
+def window_image(window: Window, *, source: str = "auto") -> tuple[Image.Image, str]:
+    """The window's pixels at native size, without any screen fallback for "print".
+
+    "auto": PrintWindow first (also the CoreWindow child of a Store app frame),
+    then the window's rectangle from the screen. "print": PrintWindow only, so
+    a Private-mode capture can never pick up whatever window is in front.
+    Returns (image, "print" | "screen").
+    """
+    if source not in ("auto", "print", "screen"):
+        raise ValueError("source must be auto, print or screen")
+    if window.minimized:
+        raise OSError(f"window {window.hwnd} is minimized; restore it first (win focus)")
+    x, y, w, h = window.rect
+    if w <= 0 or h <= 0:
+        raise OSError(f"window {window.hwnd} has an empty rectangle")
+    if source in ("auto", "print"):
+        try:
+            candidate = _print_window(window.hwnd, w, h)
+            if _blank(candidate) and window.ax_root and window.ax_root != window.hwnd:
+                # Store apps: print the CoreWindow child at its own size and
+                # paste it at its own place inside the frame-sized image, so
+                # Private-mode coordinates stay in the frame's pixel space.
+                try:
+                    from .windows import from_hwnd
+
+                    child = from_hwnd(window.ax_root)
+                    if child is not None and not child.minimized and child.rect[2] > 0 and child.rect[3] > 0:
+                        sub = _print_window(window.ax_root, child.rect[2], child.rect[3])
+                        if not _blank(sub):
+                            canvas = Image.new("RGB", (w, h), "black")
+                            canvas.paste(sub, (child.rect[0] - x, child.rect[1] - y))
+                            candidate = canvas
+                except OSError:
+                    pass
+            if _blank(candidate):
+                raise OSError("PrintWindow returned an all-black frame; try --source screen")
+            return candidate, "print"
+        except OSError:
+            if source == "print":
+                raise
+    return _screen_grab((x, y, w, h)), "screen"
 
 
 def capture(
@@ -164,31 +215,9 @@ def capture(
         origin = (x, y)
         used = "screen"
     else:
-        if source not in ("auto", "print", "screen"):
-            raise ValueError("source must be auto, print or screen")
-        if window.minimized:
-            raise OSError(f"window {window.hwnd} is minimized; restore it first (win focus)")
         x, y, w, h = window.rect
-        if w <= 0 or h <= 0:
-            raise OSError(f"window {window.hwnd} has an empty rectangle")
         origin = (x, y)
-        image = None
-        used = "screen"
-        if source in ("auto", "print"):
-            try:
-                candidate = _print_window(window.hwnd, w, h)
-                if _blank(candidate):
-                    if source == "print":
-                        raise OSError("PrintWindow returned a blank frame; try --source screen")
-                else:
-                    image = candidate
-                    used = "print"
-            except OSError:
-                if source == "print":
-                    raise
-        if image is None:
-            image = _screen_grab((x, y, w, h))
-            used = "screen"
+        image, used = window_image(window, source=source)
 
     scale = 1.0
     if max_edge and max(image.size) > max_edge:

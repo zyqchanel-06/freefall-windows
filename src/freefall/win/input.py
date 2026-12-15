@@ -41,6 +41,7 @@ WM_RBUTTONDOWN, WM_RBUTTONUP = 0x0204, 0x0205
 WM_MBUTTONDOWN, WM_MBUTTONUP = 0x0207, 0x0208
 WM_KEYDOWN, WM_KEYUP = 0x0100, 0x0101
 WM_CHAR = 0x0102
+WM_MOUSEWHEEL, WM_MOUSEHWHEEL = 0x020A, 0x020E
 
 MK_LBUTTON = 0x0001
 MK_RBUTTON = 0x0002
@@ -105,6 +106,18 @@ def background_text(hwnd: int, text: str) -> int:
     return posted
 
 
+def background_key(hwnd: int, vk: int, up: bool = False) -> bool:
+    """Post one virtual-key event to one window handle."""
+    _windows_only()
+    scan = int(user32.MapVirtualKeyW(int(vk), 0)) & 0xFF
+    lparam = 1 | (scan << 16)
+    if int(vk) in _EXTENDED_VKS:
+        lparam |= 1 << 24
+    if up:
+        lparam |= (1 << 30) | (1 << 31)
+    return bool(user32.PostMessageW(int(hwnd), WM_KEYUP if up else WM_KEYDOWN, int(vk), lparam))
+
+
 def background_keys(hwnd: int, keys: list[str]) -> int:
     """Post a key combo (canonical names) to one window handle."""
     _windows_only()
@@ -116,20 +129,69 @@ def background_keys(hwnd: int, keys: list[str]) -> int:
             raise ValueError(f"unavailable key on Windows: {name!r}")
         return code
 
-    def send(code: int, up: bool) -> int:
-        scan = int(user32.MapVirtualKeyW(code, 0)) & 0xFF
-        lparam = 1 | (scan << 16)
-        if code in _EXTENDED_VKS:
-            lparam |= 1 << 24
-        if up:
-            lparam |= (1 << 30) | (1 << 31)
-        return 1 if user32.PostMessageW(int(hwnd), WM_KEYUP if up else WM_KEYDOWN, code, lparam) else 0
-
     posted = 0
     for k in keys:
-        posted += send(vk(k), False)
+        posted += int(background_key(hwnd, vk(k), False))
     for k in reversed(keys):
-        posted += send(vk(k), True)
+        posted += int(background_key(hwnd, vk(k), True))
+    return posted
+
+
+class _GUITHREADINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("flags", wintypes.DWORD),
+        ("hwndActive", wintypes.HWND),
+        ("hwndFocus", wintypes.HWND),
+        ("hwndCapture", wintypes.HWND),
+        ("hwndMenuOwner", wintypes.HWND),
+        ("hwndMoveSize", wintypes.HWND),
+        ("hwndCaret", wintypes.HWND),
+        ("rcCaret", wintypes.RECT),
+    ]
+
+
+def focused_child(window: Window) -> int:
+    """The control that receives typed input in this window's thread.
+
+    GetGUIThreadInfo reports the thread's focus window even when the window is
+    not in the foreground, which is exactly the target for posted WM_CHAR.
+    Falls back to the top-level window itself when no child has focus.
+    """
+    _windows_only()
+    user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+    user32.GetGUIThreadInfo.argtypes = [wintypes.DWORD, ctypes.POINTER(_GUITHREADINFO)]
+    user32.GetGUIThreadInfo.restype = wintypes.BOOL
+    user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+    user32.GetAncestor.restype = wintypes.HWND
+    tid = user32.GetWindowThreadProcessId(window.hwnd, None)
+    info = _GUITHREADINFO()
+    info.cbSize = ctypes.sizeof(_GUITHREADINFO)
+    if tid and user32.GetGUIThreadInfo(tid, ctypes.byref(info)) and info.hwndFocus:
+        # Same thread can own another top-level window (dialogs): only a focus
+        # inside the target window's own tree is a valid background target.
+        root = int(user32.GetAncestor(info.hwndFocus, 2) or 0)  # GA_ROOT
+        if root in (int(window.hwnd), int(window.ax_root)):
+            return int(info.hwndFocus)
+    return int(window.hwnd)
+
+
+def background_scroll(window: Window, screen_x: int, screen_y: int, dx: int, dy: int) -> int:
+    """Post wheel messages at a screen point (lParam is screen coordinates)."""
+    _windows_only()
+    lp = _lparam(int(screen_x), int(screen_y))
+    posted = 0
+    if dy:
+        delta = (int(dy) * 120) & 0xFFFF
+        wparam = delta << 16
+        if user32.PostMessageW(window.hwnd, WM_MOUSEWHEEL, wparam, lp):
+            posted += 1
+    if dx:
+        delta = (-int(dx) * 120) & 0xFFFF
+        wparam = delta << 16
+        if user32.PostMessageW(window.hwnd, WM_MOUSEHWHEEL, wparam, lp):
+            posted += 1
     return posted
 
 

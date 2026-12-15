@@ -1,20 +1,26 @@
-"""A listen-only global hotkey on Windows (WH_KEYBOARD_LL, ctypes).
+"""A listen-only push-to-talk hotkey on Windows (WH_KEYBOARD_LL, ctypes).
 
 Default combo: Ctrl+Alt+Space. Windows IMEs own Ctrl+Space, so the panel's
 default avoids it. The hook only observes: it always calls CallNextHookEx and
 never blocks the keys, so the combo still reaches the focused app.
+
+Ctrl+Alt held while Space goes down queues "down" once and the matching
+release (Space, Ctrl or Alt) queues "up" once. Auto-repeat and unrelated keys
+are ignored. Earlier versions queued ``None`` for every press; consumers now
+read "down"/"up" from the same ``events`` queue.
 """
 from __future__ import annotations
 
 import ctypes
 import queue
 import threading
-import time
 from ctypes import wintypes
 
 WH_KEYBOARD_LL = 13
 WM_KEYDOWN = 0x0100
+WM_KEYUP = 0x0101
 WM_SYSKEYDOWN = 0x0104
+WM_SYSKEYUP = 0x0105
 
 VK_CONTROL = 0x11
 VK_MENU = 0x12
@@ -62,19 +68,53 @@ def _api():
     return user32, kernel32
 
 
+class HotkeyState:
+    """Pure state machine: one keyboard edge -> "down" / "up" / None.
+
+    ``feed(vk, is_down, ctrl, alt)`` takes a single key event. Pressing Space
+    while Ctrl and Alt are held emits "down" once; auto-repeat while held is
+    ignored. Releasing Space, Ctrl or Alt emits "up" once. A keyup of any
+    other key also ends an active press when Ctrl and Alt are no longer held,
+    which covers a modifier keyup the hook did not see.
+    """
+
+    def __init__(self) -> None:
+        self.active = False
+
+    def feed(self, vk: int, is_down: bool, ctrl: bool = False, alt: bool = False) -> str | None:
+        if is_down:
+            if vk == VK_SPACE and ctrl and alt and not self.active:
+                self.active = True
+                return "down"
+            return None
+        if not self.active:
+            return None
+        if vk in (VK_SPACE, VK_CONTROL, VK_MENU) or not (ctrl and alt):
+            self.active = False
+            return "up"
+        return None
+
+
 class GlobalHotkey:
-    """Ctrl+Alt+Space from any app. Put a tick in `events` when it fires."""
+    """Ctrl+Alt+Space from any app: `events` yields "down" and "up" edges."""
 
     def __init__(self, debounce_s: float = 0.4) -> None:
-        self.events: "queue.Queue[None]" = queue.Queue()
+        self.events: "queue.Queue[str]" = queue.Queue()
+        # Kept for API compatibility; held-key auto-repeat is now filtered
+        # by HotkeyState instead of by the clock.
         self.debounce_s = debounce_s
         self.error: str | None = None
         self._thread: threading.Thread | None = None
         self._thread_id: int | None = None
-        self._last = 0.0
+        self._state = HotkeyState()
         self._ready = threading.Event()
 
     def start(self) -> "GlobalHotkey":
+        if self._thread is not None and self._thread.is_alive():
+            return self  # never install a second hook
+        self.error = None
+        self._ready.clear()
+        self._state = HotkeyState()
         self._thread = threading.Thread(target=self._run, name="freefall-hotkey", daemon=True)
         self._thread.start()
         self._ready.wait(2.0)
@@ -96,16 +136,19 @@ class GlobalHotkey:
         user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 0)
 
         def proc(n_code, wparam, lparam):
-            if n_code >= 0 and wparam in (WM_KEYDOWN, WM_SYSKEYDOWN):
+            if n_code >= 0 and wparam in (WM_KEYDOWN, WM_SYSKEYDOWN, WM_KEYUP, WM_SYSKEYUP):
                 try:
                     info = KBDLLHOOKSTRUCT.from_address(int(lparam))
-                    ctrl = user32.GetAsyncKeyState(VK_CONTROL) & 0x8000
-                    alt = user32.GetAsyncKeyState(VK_MENU) & 0x8000
-                    if info.vkCode == VK_SPACE and ctrl and alt:
-                        now = time.monotonic()
-                        if now - self._last >= self.debounce_s:
-                            self._last = now
-                            self.events.put(None)
+                    vk = int(info.vkCode)
+                    ctrl = bool(user32.GetAsyncKeyState(VK_CONTROL) & 0x8000)
+                    alt = bool(user32.GetAsyncKeyState(VK_MENU) & 0x8000)
+                    is_down = wparam in (WM_KEYDOWN, WM_SYSKEYDOWN)
+                    # During a low-level hook GetAsyncKeyState can still report
+                    # the released key as down, so releasing Space/Ctrl/Alt always
+                    # ends; any other keyup only ends when both modifiers are up.
+                    event = self._state.feed(vk, is_down, ctrl=ctrl, alt=alt)
+                    if event is not None:
+                        self.events.put(event)
                 except Exception:
                     pass
             return user32.CallNextHookEx(None, n_code, wparam, lparam)

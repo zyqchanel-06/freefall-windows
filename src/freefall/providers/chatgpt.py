@@ -40,10 +40,11 @@ import json
 import os
 import re
 import subprocess
+import sys
 from collections import deque
 from glob import glob
 from pathlib import Path
-from typing import Any, AsyncIterator, Callable, Sequence
+from typing import Any, AsyncIterator, Callable, Iterable, Sequence
 
 from .. import __version__
 from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec
@@ -109,30 +110,327 @@ INSTALL_HINT = ("Freefall could not find a trusted Codex CLI. Install it yoursel
 # Groups whose members can already act as root (macOS): a folder they may write
 # to is as trusted as a root-owned one. Homebrew's /opt/homebrew/bin is admin-writable.
 _TRUSTED_GIDS = {0, 80}  # wheel, admin
-_SYSTEM_PATH = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"]
+_POSIX_SYSTEM_PATH = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"]
+
+# Windows: the file types Codex can be installed as, in the order tried.
+_WIN_EXEC_EXTS = (".exe", ".cmd", ".bat")
+
+# Owners trusted to hold the Codex CLI besides the current user.
+_WIN_TRUSTED_OWNER_SIDS = frozenset({
+    "S-1-5-18",  # NT AUTHORITY\SYSTEM
+    "S-1-5-32-544",  # BUILTIN\Administrators
+    "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464",  # NT SERVICE\TrustedInstaller
+})
+# Broad principals that must not be able to write to the CLI or its folder.
+_WIN_BROAD_SIDS = frozenset({
+    "S-1-1-0",  # Everyone
+    "S-1-5-11",  # Authenticated Users
+    "S-1-5-32-545",  # BUILTIN\Users
+    "S-1-5-32-546",  # BUILTIN\Guests
+    "S-1-5-7",  # ANONYMOUS LOGON
+    "S-1-5-4",  # INTERACTIVE
+    "S-1-5-2",  # NETWORK
+    "S-1-5-3",  # BATCH
+    "S-1-5-6",  # SERVICE
+    "S-1-2-1",  # CONSOLE LOGON
+    "S-1-15-2-1",  # ALL APPLICATION PACKAGES
+    "S-1-15-2-2",  # ALL RESTRICTED APPLICATION PACKAGES
+})
+# Access-mask bits that let the holder rewrite or replace the CLI. File and
+# folder rights share the low 16 bits; DELETE and WRITE_DAC/WRITE_OWNER let a
+# holder remove the file or take it over as well.
+_WIN_WRITE_MASK = (
+    0x00000002  # FILE_WRITE_DATA / FILE_ADD_FILE
+    | 0x00000004  # FILE_APPEND_DATA / FILE_ADD_SUBDIRECTORY
+    | 0x00000010  # FILE_WRITE_EA
+    | 0x00000040  # FILE_DELETE_CHILD
+    | 0x00000100  # FILE_WRITE_ATTRIBUTES
+    | 0x00010000  # DELETE
+    | 0x00040000  # WRITE_DAC
+    | 0x00080000  # WRITE_OWNER
+    | 0x10000000  # GENERIC_ALL
+    | 0x40000000  # GENERIC_WRITE
+)
+# ACE types that grant access and whose SID we know how to find.
+_WIN_ALLOW_ACE_TYPES = {0x00, 0x05, 0x09, 0x0B}
+# ACE types that never grant access: deny, audit/alarm and label ACEs.
+_WIN_IGNORED_ACE_TYPES = {
+    0x01, 0x02, 0x03, 0x06, 0x07, 0x08, 0x0A, 0x0C, 0x0D, 0x0E, 0x0F, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15,
+}
+
+_OWNERSHIP_UNAVAILABLE = ("Freefall could not find a trusted Codex CLI because file ownership checks "
+                          "are unavailable on this platform. Choose another provider.")
+
+
+def _is_windows() -> bool:
+    """Read at call time so tests can exercise both platform branches."""
+    return sys.platform == "win32"
+
+
+def _system_path() -> list[str]:
+    """The system folders Codex (and cmd.exe) may need on PATH."""
+    if not _is_windows():
+        return list(_POSIX_SYSTEM_PATH)
+    root = os.environ.get("SystemRoot") or os.environ.get("WINDIR") or r"C:\Windows"
+    return [os.path.join(root, "System32"), root, os.path.join(root, "System32", "Wbem"),
+            os.path.join(root, "System32", "WindowsPowerShell", "v1.0")]
+
+
+_SYSTEM_PATH = _system_path()
+
+
+def _windows_candidate_dirs(home: Path) -> list[str]:
+    return [str(home / "AppData" / "Roaming" / "npm"), str(home / ".local" / "bin"),
+            str(home / ".cargo" / "bin"), str(home / ".bun" / "bin"), str(home / ".volta" / "bin"),
+            str(home / "AppData" / "Local" / "Programs" / "codex"),
+            str(home / "AppData" / "Local" / "Programs" / "Codex"),
+            str(home / "AppData" / "Local" / "Programs" / "OpenAI" / "Codex"),
+            str(home / "scoop" / "shims")]
 
 
 def _candidate_dirs(home: Path) -> list[str]:
     """Where `codex` usually lives. Searched before PATH, so an earlier PATH
     folder cannot shadow a normal install."""
+    if _is_windows():
+        return _windows_candidate_dirs(home)
     dirs = [str(home / ".local/bin"), "/opt/homebrew/bin", "/usr/local/bin", str(home / ".npm-global/bin"),
             str(home / ".bun/bin"), str(home / ".volta/bin"), str(home / ".cargo/bin")]
     dirs += sorted(glob(str(home / ".nvm/versions/node/*/bin")), reverse=True)
     return dirs
 
 
-def ownership_issue() -> str | None:
-    """Windows needs a native ownership check before we can trust a CLI."""
-    if not hasattr(os, "getuid"):
-        return ("Freefall could not find a trusted Codex CLI because file ownership checks "
-                "are unavailable on this platform. Choose another provider.")
+def _win_trusted_owner(owner_sid: str | None, user_sid: str | None) -> bool:
+    sid = (owner_sid or "").upper()
+    if not sid:
+        return False
+    return sid in _WIN_TRUSTED_OWNER_SIDS or (bool(user_sid) and sid == user_sid.upper())
+
+
+def _win_dacl_safe(aces: Iterable[tuple[int, int, str, int]]) -> bool:
+    """True when no allow ACE gives a broad principal a way to rewrite the
+    file. ACEs are (type, flags, SID string, access mask)."""
+    for ace_type, _flags, sid, mask in aces:
+        if ace_type in _WIN_ALLOW_ACE_TYPES and (sid or "").upper() in _WIN_BROAD_SIDS and mask & _WIN_WRITE_MASK:
+            return False
+    return True
+
+
+def _win_security_ok(owner_sid: str | None, user_sid: str | None,
+                     aces: Iterable[tuple[int, int, str, int]]) -> bool:
+    """Owner is this user, SYSTEM, Administrators or TrustedInstaller and the
+    DACL gives no broad principal write-like access."""
+    return _win_trusted_owner(owner_sid, user_sid) and _win_dacl_safe(aces)
+
+
+def _win_ace_sid_offset(ace_type: int, object_flags: int = 0) -> int | None:
+    """Byte offset of the SID in an allow ACE, or None for any other type."""
+    if ace_type in (0x00, 0x09):
+        return 8
+    if ace_type in (0x05, 0x0B):
+        return 12 + (16 if object_flags & 0x01 else 0) + (16 if object_flags & 0x02 else 0)
     return None
 
 
+class _Win32Security:
+    """The Win32 calls the trust check needs (ctypes, no new dependencies):
+    GetNamedSecurityInfoW for owner and DACL, GetAce for every ACE, and the
+    process token's user SID."""
+
+    _SE_FILE_OBJECT = 1
+    _OWNER_INFO = 0x00000001
+    _DACL_INFO = 0x00000004
+    _TOKEN_QUERY = 0x0008
+    _TokenUser = 1
+    _ERROR_INSUFFICIENT_BUFFER = 122
+
+    def __init__(self) -> None:
+        import ctypes
+        from ctypes import wintypes as wt
+
+        self.ctypes = ctypes
+        self.wt = wt
+        self._user_sid: str | None = None
+        advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+        def bind(dll, name, argtypes, restype):
+            fn = getattr(dll, name)
+            fn.argtypes = argtypes
+            fn.restype = restype
+            return fn
+
+        self.GetNamedSecurityInfoW = bind(advapi32, "GetNamedSecurityInfoW", [
+            wt.LPCWSTR, wt.DWORD, wt.DWORD, ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_void_p),
+            ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_void_p),
+        ], wt.DWORD)
+        self.GetSecurityDescriptorDacl = bind(advapi32, "GetSecurityDescriptorDacl", [
+            ctypes.c_void_p, ctypes.POINTER(wt.BOOL), ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(wt.BOOL),
+        ], wt.BOOL)
+        self.GetAce = bind(advapi32, "GetAce", [ctypes.c_void_p, wt.DWORD, ctypes.POINTER(ctypes.c_void_p)], wt.BOOL)
+        self.ConvertSidToStringSidW = bind(advapi32, "ConvertSidToStringSidW",
+                                            [ctypes.c_void_p, ctypes.POINTER(wt.LPWSTR)], wt.BOOL)
+        self.OpenProcessToken = bind(advapi32, "OpenProcessToken",
+                                     [wt.HANDLE, wt.DWORD, ctypes.POINTER(wt.HANDLE)], wt.BOOL)
+        self.GetTokenInformation = bind(advapi32, "GetTokenInformation",
+                                        [wt.HANDLE, ctypes.c_int, ctypes.c_void_p, wt.DWORD,
+                                         ctypes.POINTER(wt.DWORD)], wt.BOOL)
+        self.GetCurrentProcess = bind(kernel32, "GetCurrentProcess", [], wt.HANDLE)
+        self.LocalFree = bind(kernel32, "LocalFree", [wt.HLOCAL], wt.HLOCAL)
+        self.CloseHandle = bind(kernel32, "CloseHandle", [wt.HANDLE], wt.BOOL)
+
+        class ACE_HEADER(ctypes.Structure):
+            _fields_ = [("AceType", ctypes.c_ubyte), ("AceFlags", ctypes.c_ubyte), ("AceSize", ctypes.c_ushort)]
+
+        class ACL(ctypes.Structure):
+            _fields_ = [("AclRevision", ctypes.c_ubyte), ("Sbz1", ctypes.c_ubyte), ("AclSize", ctypes.c_ushort),
+                        ("AceCount", ctypes.c_ushort), ("Sbz2", ctypes.c_ushort)]
+
+        self.ACE_HEADER, self.ACL = ACE_HEADER, ACL
+
+    def _sid_string(self, sid: int) -> str:
+        ctypes = self.ctypes
+        text = self.wt.LPWSTR()
+        if not self.ConvertSidToStringSidW(sid, ctypes.byref(text)):
+            raise OSError(ctypes.get_last_error(), "ConvertSidToStringSidW failed")
+        try:
+            if not text.value:
+                raise OSError(1, "ConvertSidToStringSidW returned no string")
+            return str(text.value)
+        finally:
+            self.LocalFree(ctypes.cast(text, ctypes.c_void_p))
+
+    def current_user_sid(self) -> str:
+        if self._user_sid is not None:
+            return self._user_sid
+        ctypes = self.ctypes
+        token = ctypes.c_void_p()
+        if not self.OpenProcessToken(self.GetCurrentProcess(), self._TOKEN_QUERY, ctypes.byref(token)):
+            raise OSError(ctypes.get_last_error(), "OpenProcessToken failed")
+        try:
+            size = self.wt.DWORD(0)
+            ok = self.GetTokenInformation(token, self._TokenUser, None, 0, ctypes.byref(size))
+            err = ctypes.get_last_error()
+            if ok or err != self._ERROR_INSUFFICIENT_BUFFER or not size.value:
+                raise OSError(err or 1, "GetTokenInformation size failed")
+            buf = (ctypes.c_ubyte * size.value)()
+            if not self.GetTokenInformation(token, self._TokenUser, buf, size.value, ctypes.byref(size)):
+                raise OSError(ctypes.get_last_error(), "GetTokenInformation failed")
+            sid = ctypes.c_void_p.from_buffer(buf).value
+            if not sid:
+                raise OSError(1, "token has no user SID")
+            self._user_sid = self._sid_string(sid)
+            return self._user_sid
+        finally:
+            self.CloseHandle(token)
+
+    def _aces(self, acl_ptr: int) -> tuple[tuple[int, int, str, int], ...]:
+        ctypes = self.ctypes
+        count = self.ACL.from_address(acl_ptr).AceCount
+        out: list[tuple[int, int, str, int]] = []
+        for index in range(count):
+            ace = ctypes.c_void_p()
+            if not self.GetAce(ctypes.c_void_p(acl_ptr), index, ctypes.byref(ace)):
+                raise OSError(ctypes.get_last_error(), "GetAce failed")
+            if not ace.value:
+                raise OSError(1, "GetAce returned no ACE")
+            head = self.ACE_HEADER.from_address(ace.value)
+            if head.AceType in _WIN_IGNORED_ACE_TYPES:
+                continue
+            flags = 0
+            if head.AceType in (0x05, 0x0B):
+                flags = ctypes.c_uint32.from_address(ace.value + 8).value
+            offset = _win_ace_sid_offset(head.AceType, flags)
+            if offset is None:
+                raise OSError(1, f"unsupported ACE type 0x{head.AceType:02x}")
+            if offset + 8 > head.AceSize:
+                raise OSError(1, "ACE is too small to hold a SID")
+            mask = ctypes.c_uint32.from_address(ace.value + 4).value
+            out.append((head.AceType, head.AceFlags, self._sid_string(ace.value + offset), mask))
+        return tuple(out)
+
+    def read(self, path: str) -> tuple[str, tuple[tuple[int, int, str, int], ...]]:
+        """(owner SID string, ACEs) for `path`; raises OSError when the owner
+        or DACL cannot be read or the DACL is missing (absent = everyone)."""
+        ctypes = self.ctypes
+        owner, group, dacl, sacl, sd = (ctypes.c_void_p() for _ in range(5))
+        err = self.GetNamedSecurityInfoW(
+            path, self._SE_FILE_OBJECT, self._OWNER_INFO | self._DACL_INFO, ctypes.byref(owner),
+            ctypes.byref(group), ctypes.byref(dacl), ctypes.byref(sacl), ctypes.byref(sd))
+        if err != 0:
+            raise OSError(err, f"GetNamedSecurityInfoW failed for {path!r}")
+        try:
+            if not sd.value or not owner.value:
+                raise OSError(1, f"no owner security information for {path!r}")
+            present, defaulted, pdacl = self.wt.BOOL(), self.wt.BOOL(), ctypes.c_void_p()
+            if not self.GetSecurityDescriptorDacl(sd, ctypes.byref(present), ctypes.byref(pdacl),
+                                                  ctypes.byref(defaulted)):
+                raise OSError(ctypes.get_last_error(), "GetSecurityDescriptorDacl failed")
+            if not present.value or not pdacl.value:
+                raise OSError(1, f"no DACL on {path!r} (unrestricted)")
+            return self._sid_string(owner.value), self._aces(pdacl.value)
+        finally:
+            if sd.value:
+                self.LocalFree(ctypes.c_void_p(sd.value))
+
+
+_WIN32_SECURITY: Any = None
+
+
+def _win32_security() -> _Win32Security | None:
+    """The Win32 bindings, loaded once; None when this platform has none (or
+    they fail to load). Callers fail closed when it is None."""
+    global _WIN32_SECURITY
+    if not _is_windows():
+        return None
+    if _WIN32_SECURITY is None:
+        try:
+            _WIN32_SECURITY = _Win32Security()
+        except Exception:
+            _WIN32_SECURITY = False
+    return _WIN32_SECURITY or None
+
+
+def _windows_security_info(path: str) -> tuple[str, tuple[tuple[int, int, str, int], ...]]:
+    api = _win32_security()
+    if api is None:
+        raise OSError(1, "Windows security information is unavailable")
+    return api.read(path)
+
+
+def _windows_current_user_sid() -> str:
+    api = _win32_security()
+    if api is None:
+        raise OSError(1, "Windows security information is unavailable")
+    return api.current_user_sid()
+
+
+def ownership_issue() -> str | None:
+    """A message when this platform cannot check who owns files, else None."""
+    if _is_windows():
+        return None if _win32_security() is not None else _OWNERSHIP_UNAVAILABLE
+    if not hasattr(os, "getuid"):
+        return _OWNERSHIP_UNAVAILABLE
+    return None
+
+
+def _safe_owner_windows(path: Path) -> bool:
+    try:
+        owner_sid, aces = _windows_security_info(str(path))
+        user_sid = _windows_current_user_sid()
+    except Exception:  # no descriptor, no token, unparseable ACL: fail closed
+        return False
+    return _win_security_ok(owner_sid, user_sid, aces)
+
+
 def _safe_owner(path: Path) -> bool:
-    """Owned by root or this user, not writable by others (or by a group that is not wheel/admin)."""
+    """Owned by root or this user, not writable by others (or by a group that is
+    not wheel/admin). On Windows: the owner is this user, SYSTEM,
+    Administrators or TrustedInstaller and no broad principal can write to the
+    file or folder. Any check that cannot be completed is not trusted."""
     if ownership_issue():
         return False
+    if _is_windows():
+        return _safe_owner_windows(path)
     try:
         st = path.stat()
     except OSError:
@@ -145,15 +443,21 @@ def _safe_owner(path: Path) -> bool:
 def trusted_executable(path: str | Path) -> str | None:
     """`path` itself (absolute, unresolved) when it is an executable file that
     nobody but root, admins or this user can replace: the file, its folder,
-    and the file and folder a symlink points to. Else None."""
+    and the file and folder a symlink points to. On Windows only .exe, .cmd and
+    .bat files count (PATHEXT style). Else None."""
     p = Path(path)
     if not p.is_absolute():
+        return None
+    windows = _is_windows()
+    if windows and p.suffix.lower() not in _WIN_EXEC_EXTS:
         return None
     try:
         real = p.resolve(strict=True)
     except (OSError, RuntimeError):
         return None
-    if not real.is_file() or not os.access(real, os.X_OK):
+    if not real.is_file():
+        return None
+    if not windows and not os.access(real, os.X_OK):
         return None
     if all(_safe_owner(x) for x in {p.parent, real, real.parent}):
         return str(p)
@@ -168,10 +472,18 @@ def _path_dirs(env: dict[str, str]) -> list[str]:
         cwd = None
     out = []
     for entry in env.get("PATH", "").split(os.pathsep):
+        if _is_windows():
+            entry = entry.strip().strip('"')
         if not entry or not os.path.isabs(entry) or os.path.realpath(entry) == cwd:
             continue
         out.append(entry)
     return out
+
+
+def _codex_names() -> tuple[str, ...]:
+    """File names tried in a folder, in order: just `codex` on POSIX, and
+    codex.exe, codex.cmd, codex.bat on Windows (PATHEXT style)."""
+    return tuple("codex" + ext for ext in _WIN_EXEC_EXTS) if _is_windows() else ("codex",)
 
 
 def find_codex(config: Any = None, env: dict[str, str] | None = None, home: Path | None = None) -> str | None:
@@ -191,21 +503,45 @@ def find_codex(config: Any = None, env: dict[str, str] | None = None, home: Path
         p = os.path.expanduser(explicit)
         return trusted_executable(p) if os.path.isabs(p) else None
     seen: set[str] = set()
+    names = _codex_names()
     for folder in [*_candidate_dirs(home or Path.home()), *_path_dirs(env)]:
         if folder in seen or not _safe_owner(Path(folder)):
             continue
         seen.add(folder)
-        found = trusted_executable(os.path.join(folder, "codex"))
-        if found:
-            return found
+        for name in names:
+            found = trusted_executable(os.path.join(folder, name))
+            if found:
+                return found
     return None
 
 
 # Environment the Codex CLI gets: what it needs to run and reach the network,
 # never the brain's API keys (OPENAI_API_KEY and friends) or anything else.
-_ENV_KEEP = {"HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "LANG", "TERM", "CODEX_HOME", "SSL_CERT_FILE",
-             "SSL_CERT_DIR", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "ALL_PROXY", "https_proxy", "http_proxy",
-             "no_proxy", "all_proxy", "__CF_USER_TEXT_ENCODING"}
+_POSIX_ENV_KEEP = {"HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "LANG", "TERM", "CODEX_HOME", "SSL_CERT_FILE",
+                   "SSL_CERT_DIR", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "ALL_PROXY", "https_proxy", "http_proxy",
+                   "no_proxy", "all_proxy", "__CF_USER_TEXT_ENCODING"}
+# Windows variables cmd.exe, node and Codex need to start and find their own
+# files. PATH is rebuilt by child_env, never copied from the brain's process.
+_WINDOWS_ENV_KEEP = {"SYSTEMROOT", "WINDIR", "PATHEXT", "COMSPEC", "USERPROFILE", "APPDATA", "LOCALAPPDATA",
+                     "HOMEDRIVE", "HOMEPATH", "TEMP", "TMP", "SYSTEMDRIVE", "OS", "NUMBER_OF_PROCESSORS",
+                     "PROCESSOR_ARCHITECTURE", "PROCESSOR_IDENTIFIER", "PROCESSOR_LEVEL", "PROCESSOR_REVISION",
+                     "USERNAME", "USERDOMAIN", "PROGRAMDATA", "PROGRAMFILES", "PROGRAMFILES(X86)",
+                     "COMMONPROGRAMFILES", "CODEX_HOME", "SSL_CERT_FILE", "SSL_CERT_DIR", "HTTPS_PROXY",
+                     "HTTP_PROXY", "NO_PROXY", "ALL_PROXY", "https_proxy", "http_proxy", "no_proxy", "all_proxy"}
+
+
+def _env_keep() -> set[str]:
+    return _WINDOWS_ENV_KEEP if _is_windows() else _POSIX_ENV_KEEP
+
+
+_ENV_KEEP = _env_keep()
+
+
+def _windows_runtime_dirs() -> list[str]:
+    """Folders the npm-installed Codex launcher needs on PATH (node.exe)."""
+    program_files = os.environ.get("ProgramFiles") or r"C:\Program Files"
+    program_files_x86 = os.environ.get("ProgramFiles(x86)") or r"C:\Program Files (x86)"
+    return [os.path.join(program_files, "nodejs"), os.path.join(program_files_x86, "nodejs")]
 
 
 def child_env(codex: str, env: dict[str, str] | None = None, home: Path | None = None) -> dict[str, str]:
@@ -213,9 +549,16 @@ def child_env(codex: str, env: dict[str, str] | None = None, home: Path | None =
     `codex` was found, where it really lives (an npm install runs
     `#!/usr/bin/env node`), the usual install folders and the system ones."""
     env = os.environ if env is None else env
-    out = {k: v for k, v in env.items() if k in _ENV_KEEP or k.startswith("LC_")}
+    keep = _env_keep()
+    if _is_windows():
+        out = {k: v for k, v in env.items() if k.upper() in keep or k.upper().startswith("LC_")}
+    else:
+        out = {k: v for k, v in env.items() if k in keep or k.startswith("LC_")}
     folders = [os.path.dirname(codex), os.path.dirname(os.path.realpath(codex)),
-               *_candidate_dirs(home or Path.home()), *_SYSTEM_PATH]
+               *_candidate_dirs(home or Path.home())]
+    if _is_windows():
+        folders += _windows_runtime_dirs()
+    folders += _system_path()
     path: list[str] = []
     for f in folders:
         if f not in path and os.path.isdir(f) and _safe_owner(Path(f)):
@@ -224,12 +567,90 @@ def child_env(codex: str, env: dict[str, str] | None = None, home: Path | None =
     return out
 
 
+def _comspec(env: dict[str, str] | None = None) -> str:
+    """cmd.exe for wrapping .cmd/.bat files: %COMSPEC%, else System32\\cmd.exe."""
+    env = os.environ if env is None else env
+    comspec = env.get("COMSPEC") or env.get("ComSpec")
+    if comspec:
+        return comspec
+    root = env.get("SYSTEMROOT") or env.get("SystemRoot") or env.get("WINDIR") or r"C:\Windows"
+    return os.path.join(root, "System32", "cmd.exe")
+
+
+def _is_batch(path: str | os.PathLike[str]) -> bool:
+    return os.path.splitext(str(path))[1].lower() in (".cmd", ".bat")
+
+
+def process_argv(argv: Sequence[str], env: dict[str, str] | None = None) -> list[str]:
+    """The argv to spawn for `argv`. On Windows CreateProcess cannot start a
+    .cmd/.bat itself, so it runs through `cmd.exe /d /s /c`: the result keeps
+    argv[0] as the batch file and adds cmd.exe, /d, /s and /c in front.
+    Callers still use the original argv[0] for child_env. Anything else,
+    including every POSIX argv, comes back unchanged."""
+    args = list(argv)
+    if _is_windows() and args and _is_batch(args[0]):
+        return [_comspec(env), "/d", "/s", "/c", *args]
+    return args
+
+
+def _cmd_quote(arg: str) -> str:
+    """One token quoted for cmd.exe: double quotes keep spaces and & | < > ^ ( )
+    literal; a literal double quote is written as two of them."""
+    return '"' + str(arg).replace('"', '""') + '"'
+
+
+def _cmd_command_line(argv: Sequence[str], env: dict[str, str] | None = None) -> str:
+    """The raw CreateProcess command line that runs a batch `argv` through
+    `cmd.exe /d /s /c`. The /c command is wrapped in an extra pair of quotes
+    (cmd /s strips it) and every token is quoted for cmd.exe, so spaces,
+    quotes and shell metacharacters in paths or arguments stay data."""
+    wrapped = process_argv(argv, env)
+    if len(wrapped) < 5 or wrapped[1:4] != ["/d", "/s", "/c"]:
+        return subprocess.list2cmdline(wrapped)
+    inner = " ".join(_cmd_quote(a) for a in wrapped[4:])
+    return f"{_cmd_quote(wrapped[0])} /d /s /c \"{inner}\""
+
+
+_SUBPROCESS_LIMIT = 32 * 1024 * 1024
+
+
+async def _spawn_command_line(cmdline: str, *, cwd: str | None,
+                              env: dict[str, str] | None) -> asyncio.subprocess.Process:
+    """Start an already-quoted Windows command line. asyncio's public exec API
+    joins argv with subprocess.list2cmdline, which escapes quotes for the C
+    runtime rather than for cmd.exe; passing the finished line through the
+    same Windows transport keeps cmd.exe's own quoting rules."""
+    loop = asyncio.get_running_loop()
+    protocol = asyncio.subprocess.SubprocessStreamProtocol(limit=_SUBPROCESS_LIMIT, loop=loop)
+    make = getattr(loop, "_make_subprocess_transport", None)
+    if make is None:
+        return await asyncio.create_subprocess_shell(
+            cmdline, cwd=cwd, env=env, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE, limit=_SUBPROCESS_LIMIT)
+    transport = await make(protocol, cmdline, False, asyncio.subprocess.PIPE, asyncio.subprocess.PIPE,
+                           asyncio.subprocess.PIPE, 0, cwd=cwd, env=env)
+    return asyncio.subprocess.Process(transport, protocol, loop)
+
+
+async def _spawn_process(argv: list[str], *, cwd: str | None = None,
+                         env: dict[str, str] | None = None) -> asyncio.subprocess.Process:
+    if _is_windows() and argv and _is_batch(argv[0]):
+        return await _spawn_command_line(_cmd_command_line(argv, env), cwd=cwd, env=env)
+    return await asyncio.create_subprocess_exec(
+        *process_argv(argv), cwd=cwd, env=env, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE, limit=_SUBPROCESS_LIMIT)
+
+
 def _run(argv: list[str], timeout: float = 15) -> subprocess.CompletedProcess | None:
     """Run a Codex CLI command: trimmed environment, home folder as the working
     folder (no project config from wherever the brain was started)."""
     try:
-        return subprocess.run(argv, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL,
-                              env=child_env(argv[0]), cwd=str(Path.home()))
+        env = child_env(argv[0])
+        if _is_windows() and argv and _is_batch(argv[0]):
+            return subprocess.run(_cmd_command_line(argv, env), capture_output=True, text=True, timeout=timeout,
+                                  stdin=subprocess.DEVNULL, env=env, cwd=str(Path.home()))
+        return subprocess.run(process_argv(argv), capture_output=True, text=True, timeout=timeout,
+                              stdin=subprocess.DEVNULL, env=env, cwd=str(Path.home()))
     except (OSError, subprocess.SubprocessError):
         return None
 
@@ -379,10 +800,7 @@ class ProcessTransport(Transport):
 
     async def start(self) -> None:
         try:
-            self.proc = await asyncio.create_subprocess_exec(
-                *self.argv, cwd=self.cwd, env=self.env, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE, limit=32 * 1024 * 1024,
-            )
+            self.proc = await _spawn_process(self.argv, cwd=self.cwd, env=self.env)
         except OSError as exc:
             raise ProviderError(f"could not start the Codex CLI ({exc.strerror or exc})") from exc
         _LIVE_PIDS.add(self.proc.pid)

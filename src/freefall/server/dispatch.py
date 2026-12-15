@@ -266,6 +266,10 @@ class SessionBrain(Brain):
             await self._dispatch(
                 cmd, ActionTiming(1, i, cmd.raw, frame.t, t, t, t, t), frame
             )
-            if self.interrupted.is_set() or self.timings[-1].extra["verdict"] == "deny":
+            if (
+                self.interrupted.is_set()
+                or self.killswitch.stopped
+                or (self.timings and self.timings[-1].extra.get("verdict") == "deny")
+            ):
                 break
         return self.confirmed

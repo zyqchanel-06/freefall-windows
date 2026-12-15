@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import ctypes
 import sys
+import threading
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -259,8 +260,46 @@ class Automation:
     # ------------------------------------------------------------ acting
     def act(self, element: Element, action: str, text: str | None = None) -> str:
         """Run one pattern action on the element. Returns the method used."""
-        UIA = self.UIA
         node = element.obj
+        if node is None:
+            raise ValueError("the element has no live UI Automation object; read the tree again")
+        return self.act_node(node, action, text)
+
+    # ------------------------------------------------------------ at a point
+    def node_actions(self, node: Any) -> list[str]:
+        """Action names the node's current patterns support (no clicks, no focus change)."""
+        UIA = self.UIA
+        actions: list[str] = []
+        for name, prop in _ACTION_PROPS.items():
+            try:
+                if node.GetCurrentPropertyValue(getattr(UIA, prop)) is True:
+                    actions.append(name)
+            except Exception:
+                pass
+        if "value" in actions:
+            actions.remove("value")
+            actions.append("set_value")
+        return actions
+
+    def node_pid(self, node: Any) -> int:
+        try:
+            return int(node.CurrentProcessId)
+        except Exception:
+            return 0
+
+    def element_at_point(self, x: float, y: float) -> Any | None:
+        """The UI Automation element at a physical screen point, or None."""
+        from ctypes import wintypes
+
+        try:
+            node = self.raw.ElementFromPoint(wintypes.POINT(int(x), int(y)))
+        except Exception:
+            return None
+        return None if _null(node) else node
+
+    def act_node(self, node: Any, action: str, text: str | None = None) -> str:
+        """Run one pattern action on a live UIA node. Returns the method used."""
+        UIA = self.UIA
         if node is None:
             raise ValueError("the element has no live UI Automation object; read the tree again")
         if action == "focus":
@@ -284,16 +323,81 @@ class Automation:
             method()
         return method_name.lower()
 
+    def _within(self, node: Any, root_hwnd: int) -> bool:
+        """True when the node is the root element or one of its descendants."""
+        try:
+            root = self.raw.ElementFromHandle(int(root_hwnd))
+        except Exception:
+            return False
+        if _null(root):
+            return False
+        try:
+            root_rid = tuple(int(v) for v in (root.GetRuntimeId() or ()))
+        except Exception:
+            root_rid = ()
+        cur = node
+        for _ in range(128):
+            try:
+                rid = tuple(int(v) for v in (cur.GetRuntimeId() or ()))
+            except Exception:
+                rid = ()
+            if root_rid and rid == root_rid:
+                return True
+            try:
+                if self.raw.CompareElements(cur, root):
+                    return True
+            except Exception:
+                pass
+            try:
+                cur = self.walker.GetParentElement(cur)
+            except Exception:
+                return False
+            if _null(cur):
+                return False
+        return False
 
-_AUTOMATION: Automation | None = None
+    def act_at(
+        self,
+        x: float,
+        y: float,
+        *,
+        pid: int | None = None,
+        action: str = "invoke",
+        actions: tuple[str, ...] | None = None,
+        root_hwnd: int | None = None,
+    ) -> str | None:
+        """Run the first supported pattern of the element under a point.
+
+        Only elements of `pid` and, when `root_hwnd` is given, only the
+        subtree of that window are touched (a sibling window of the same app
+        never receives the action). Returns the UIA method used, or None when
+        nothing actionable is there. Does not move the pointer or call
+        SetForegroundWindow; a pattern itself may make the app activate.
+        """
+        node = self.element_at_point(x, y)
+        if node is None:
+            return None
+        if pid is not None and self.node_pid(node) != int(pid):
+            return None
+        if root_hwnd is not None and not self._within(node, int(root_hwnd)):
+            return None
+        supported = self.node_actions(node)
+        for wanted in actions or (action,):
+            if wanted in supported:
+                return self.act_node(node, wanted)
+        return None
+
+
+_LOCAL = threading.local()
 
 
 def automation() -> Automation:
-    """One shared Automation for this process/thread."""
-    global _AUTOMATION
-    if _AUTOMATION is None:
-        _AUTOMATION = Automation()
-    return _AUTOMATION
+    """One Automation per thread (a UIA client belongs to one COM apartment)."""
+    inst = getattr(_LOCAL, "automation", None)
+    if inst is None:
+        inst = Automation()
+        _LOCAL.automation = inst
+    return inst
 
 
 def select(elements: list[Element], *, rid: str | None = None, index: int | None = None) -> Element:

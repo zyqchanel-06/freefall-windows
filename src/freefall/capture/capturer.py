@@ -47,7 +47,10 @@ class Capturer:
     def capture_once(self) -> Frame | None:
         t = self.clock.now()
         t0 = time.monotonic()
-        img: Image.Image = self.backend.grab(self.display, self.max_edge)
+        # A callable display follows a window that moves or resizes (Private
+        # mode on Windows); a plain geometry is the whole-display case.
+        display = self.display() if callable(self.display) else self.display
+        img: Image.Image = self.backend.grab(display, self.max_edge)
         t1 = time.monotonic()
         self.stats["grabs"] += 1
         self.stats["grab_ms"] = round((t1 - t0) * 1000, 1)
@@ -67,7 +70,7 @@ class Capturer:
             width=img.width,
             height=img.height,
             t=t,
-            display=self.display,
+            display=display,
             changed=changed,
             diff=round(score, 2),
             meta={"grab_ms": self.stats["grab_ms"], "encode_ms": self.stats["encode_ms"], "backend": self.backend.name},
@@ -90,7 +93,8 @@ class Capturer:
             self._stop.wait(max(0.0, period - elapsed))
 
     def start(self) -> "Capturer":
-        if self._thread is None:
+        if self._thread is None or not self._thread.is_alive():
+            self._stop.clear()
             self._thread = threading.Thread(target=self._run, name="freefall-capture", daemon=True)
             self._thread.start()
         return self
@@ -99,4 +103,5 @@ class Capturer:
         self._stop.set()
         if self._thread:
             self._thread.join(timeout=2.0)
-            self._thread = None
+            if not self._thread.is_alive():
+                self._thread = None

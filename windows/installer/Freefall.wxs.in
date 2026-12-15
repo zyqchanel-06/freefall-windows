@@ -1,0 +1,119 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Freefall MSI - WiX v3 source template.
+
+  This is a template: windows\msi.py fills in the @@...@@ placeholders from the
+  PyInstaller onedir output (windows\dist\Freefall) and writes the complete .wxs
+  into windows\build\msi\. Edit this template, not the generated file.
+
+  Install layout (per-user, no admin rights required):
+    %LOCALAPPDATA%\Programs\Freefall\Freefall.exe
+    %LOCALAPPDATA%\Programs\Freefall\_internal\...
+    %APPDATA%\Microsoft\Windows\Start Menu\Programs\Freefall\Freefall.lnk
+    Desktop\Freefall.lnk (feature DesktopShortcut, installed by default)
+  Uninstall through Settings > Apps ("Freefall") or msiexec /x.
+-->
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product
+      Id="@@PRODUCT_CODE@@"
+      Name="Freefall"
+      Language="1033"
+      Codepage="1252"
+      Version="@@VERSION@@"
+      Manufacturer="@@MANUFACTURER@@"
+      UpgradeCode="@@UPGRADE_CODE@@">
+    <!-- InstallScope perUser: ALLUSERS stays empty, no elevation, files under
+         %LOCALAPPDATA%\Programs. InstallPrivileges limited marks the package as
+         not requiring administrator privileges. -->
+    <Package Id="*"
+             InstallerVersion="500"
+             Compressed="yes"
+             InstallScope="perUser"
+             InstallPrivileges="limited"
+             Platform="x64"
+             Description="Freefall - talk, it clicks"
+             Comments="Freefall per-user installer" />
+
+    <!-- Major upgrade on any change of Version: the old product is removed and
+         the new one installed in one transaction. ProductCode changes with the
+         version (derived from it), UpgradeCode stays fixed. -->
+    <MajorUpgrade DowngradeErrorMessage="A newer version of Freefall is already installed." />
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+
+    <!-- Per-user scope: InstallScope=perUser sets the per-user bit (8) in the
+         package summary information and InstallPrivileges=limited marks the
+         package UAC compliant (no elevation). ALLUSERS is not authored, so the
+         installer uses the per-user context and registers under the user SID. -->
+
+    <!-- Add/Remove Programs (Apps &amp; features) metadata -->
+    <Property Id="ARPADDREVISION" Value="1" />
+    <Property Id="ARPPRODUCTICON" Value="FreefallIcon" />
+    <Property Id="ARPICON" Value="FreefallIcon" />
+    <Icon Id="FreefallIcon" SourceFile=@@ICON_SOURCE@@ />
+
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="LocalAppDataFolder">
+        <Directory Id="ProgramsDir" Name="Programs">
+          <Directory Id="INSTALLDIR" Name="Freefall">
+@@INSTALL_FILES@@
+            <Component Id="cmp_start_menu_shortcut" Guid="@@GUID_START_SHORTCUT@@" Win64="yes">
+              <Shortcut Id="StartMenuShortcut"
+                        Directory="ProgramMenuDir"
+                        Name="Freefall"
+                        Description="Freefall - talk, it clicks"
+                        Target="[INSTALLDIR]Freefall.exe"
+                        WorkingDirectory="INSTALLDIR"
+                        Icon="FreefallIcon" IconIndex="0"
+                        Advertise="no" />
+              <!-- HKCU keypath so the component is per-user (ICE38). -->
+              <RegistryValue Root="HKCU" Key="Software\Freefall" Name="StartMenuShortcut" Type="integer" Value="1" KeyPath="yes" />
+            </Component>
+            <Component Id="cmp_desktop_shortcut" Guid="@@GUID_DESKTOP_SHORTCUT@@" Win64="yes">
+              <Shortcut Id="DesktopShortcut"
+                        Directory="DesktopFolder"
+                        Name="Freefall"
+                        Description="Freefall - talk, it clicks"
+                        Target="[INSTALLDIR]Freefall.exe"
+                        WorkingDirectory="INSTALLDIR"
+                        Icon="FreefallIcon" IconIndex="0"
+                        Advertise="no" />
+              <RegistryValue Root="HKCU" Key="Software\Freefall" Name="DesktopShortcut" Type="integer" Value="1" KeyPath="yes" />
+            </Component>
+          </Directory>
+        </Directory>
+      </Directory>
+      <Directory Id="ProgramMenuFolder">
+        <Directory Id="ProgramMenuDir" Name="Freefall">
+          <Component Id="cmp_program_menu_dir" Guid="@@GUID_PROGRAM_MENU_DIR@@" Win64="yes">
+            <RemoveFolder Id="RemoveProgramMenuDir" Directory="ProgramMenuDir" On="uninstall" />
+            <RegistryValue Root="HKCU" Key="Software\Freefall" Name="ProgramMenuDir" Type="integer" Value="1" KeyPath="yes" />
+          </Component>
+        </Directory>
+      </Directory>
+      <Directory Id="DesktopFolder" Name="Desktop" />
+    </Directory>
+
+    <Feature Id="Main"
+             Title="Freefall"
+             Description="Freefall application files and the Start Menu shortcut."
+             Level="1"
+             ConfigurableDirectory="INSTALLDIR"
+             AllowAdvertise="no"
+             InstallDefault="local"
+             TypicalDefault="install"
+             Absent="disallow">
+@@COMPONENT_REFS_MAIN@@
+      <ComponentRef Id="cmp_start_menu_shortcut" />
+      <ComponentRef Id="cmp_program_menu_dir" />
+    </Feature>
+    <Feature Id="DesktopShortcut"
+             Title="Desktop shortcut"
+             Description="Create a Freefall shortcut on the desktop."
+             Level="1"
+             AllowAdvertise="no"
+             InstallDefault="local"
+             TypicalDefault="install">
+      <ComponentRef Id="cmp_desktop_shortcut" />
+    </Feature>
+  </Product>
+</Wix>
