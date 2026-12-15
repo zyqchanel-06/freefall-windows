@@ -12,7 +12,11 @@
   <img src="https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white" alt="Python 3.11+">
 </p>
 
-<p align="center"><b>Freefall for Windows —— 你说，它来点。</b></p>
+<p align="center"><b>Freefall for Windows —— 你说，它来点。<br>Freefall for Windows — Talk, it clicks.</b></p>
+
+<p align="center"><b>简体中文</b> · <a href="#english">English</a></p>
+
+<a id="zh"></a>
 
 这是 [walidboulanouar/freefall](https://github.com/walidboulanouar/freefall)（MIT）的 **Windows 版**。原版是 macOS 14+ 的 Swift 菜单栏应用；这里保留同一套 Python brain（规划模型、安全门、即时命令、MCP、本地 WebSocket 服务），在上面加了 Windows 桌面面板和一个专门给 agent 用的 Windows 后端：
 
@@ -168,3 +172,164 @@ clients/            Windows / Linux Rust 客户端（实验性）
 MIT。见 [LICENSE](LICENSE)。
 
 本项目基于 [walidboulanouar/freefall](https://github.com/walidboulanouar/freefall)（MIT）。上游可选的指针通道（pointer lane）对接 [Dexter-1 0.8B](https://huggingface.co/SteelmanLabs/Dexter-1-0.8B)（Steelman Labs，Apache 2.0），不随本项目分发。
+
+---
+
+<a id="english"></a>
+
+<p align="center"><a href="#zh">简体中文</a> · <b>English</b></p>
+
+This is the **Windows edition** of [walidboulanouar/freefall](https://github.com/walidboulanouar/freefall) (MIT). The original is a Swift menu-bar app for macOS 14+; this repo keeps the same Python brain (planner model, safety gate, instant commands, MCP, local WebSocket server) and adds a Windows desktop panel plus a Windows backend built for agents:
+
+- **Desktop panel**: a tkinter window with a tray icon, a `Ctrl+Alt+Space` global hotkey, a request box, **Dry-run / Live** modes, a Stop button and a log view.
+- **Voice input**: tick the box and the microphone keeps listening; transcription can use Windows' built-in offline recognizer `windows:zh-CN` (System.Speech, no key) or `openai:gpt-4o-mini-transcribe`, etc.
+- **Any model**: built-in OpenRouter, OpenAI, Anthropic, Gemini, DeepSeek, DashScope (Qwen), Moonshot (Kimi), Zhipu (GLM), SiliconFlow, Ollama, LM Studio and vLLM, or `openai-compatible` for any OpenAI-compatible endpoint.
+- **`freefall win`**: per-window screenshots, a UI Automation element tree with stable `rid`s, element-level actions, all as JSON.
+
+Full details are in [WINDOWS.md](WINDOWS.md) (install, panel, models, layout) and [WINDOWS-AGENT.md](WINDOWS-AGENT.md) (agent backend) — both are currently written in Chinese. The upstream README is at [walidboulanouar/freefall](https://github.com/walidboulanouar/freefall).
+
+## Install (Windows 10/11 x64)
+
+Requires Windows 10/11 x64 and Python 3.11+ (from [python.org](https://www.python.org/downloads/) or `uv`).
+
+```powershell
+git clone https://github.com/zyqchanel-06/freefall-windows
+cd freefall-windows
+pwsh -ExecutionPolicy Bypass -File windows\install.ps1
+```
+
+The script creates `.venv`, installs `freefall[windows,dev]` (including `pystray` for the tray icon), and adds **Freefall** shortcuts to the Desktop and the Start Menu.
+
+Optional arguments:
+
+| Argument | What it does |
+|---|---|
+| `-NoShortcut` | Skip the shortcuts |
+| `-Voice` | Also install the microphone extra `sounddevice` (`freefall[voice]`) |
+| `-Python <path>` | Use a specific Python interpreter |
+
+Check the setup once after installing:
+
+```powershell
+.venv\Scripts\python.exe -m freefall.cli doctor
+```
+
+Start it from the **Freefall** shortcut (Desktop / Start Menu), `windows\Freefall.cmd`, or `.venv\Scripts\pythonw.exe windows\run_freefall.pyw`.
+
+For a standalone folder without Python, build one with PyInstaller (onedir):
+
+```powershell
+pwsh -ExecutionPolicy Bypass -File windows\build.ps1        # output: windows\dist\Freefall\Freefall.exe
+```
+
+## How to use
+
+1. Type a request in the panel (e.g. "open Notepad and type hello") and press **Go** or Enter.
+2. **Dry-run** (default): plans and shows the mouse/keyboard events it would send; injects nothing.
+3. **Live**: really moves the mouse and types. The first time it asks for confirmation; press **Esc twice** within one second anytime to stop, and the panel's **Stop** cancels the task and releases held keys.
+4. No API key? Click **Demo**: `fake:demo` is an offline scripted model, so the whole flow works without a network.
+5. **Ctrl+Alt+Space** shows/hides the panel from any app (Windows input methods occupy Ctrl+Space, hence the Ctrl+Alt+Space default).
+6. The window's × only tucks it into the tray; the tray menu has Show panel / Stop task / Quit.
+7. Instant commands in Chinese (scroll down, next tab, double click, open Notepad, again...) need no model key; free-form requests need a planner model (an API key or local Ollama).
+
+### Models and keys
+
+Click ⚙ in the top-right corner to open Settings:
+
+- **provider**: the planner model, e.g. `openrouter:google/gemini-3.1-flash-lite`, `openai:<model>`, `deepseek:<model>`, `ollama:<model>`;
+- **decider**: the decision model, `local` (offline heuristics) or `openai:gpt-6-luna`, etc.;
+- **stt**: speech-to-text, `windows:zh-CN` (offline) or `openai:gpt-4o-mini-transcribe`, etc.;
+- **Base URL**: a custom endpoint. Pick `openai-compatible` as the provider, type the model id the endpoint serves (e.g. `deepseek-chat`), set the Base URL to `https://api.deepseek.com/v1`, and you are on any compatible endpoint; the built-in providers accept a custom URL too (only `https://`, or `http://` pointing at this machine).
+
+API keys are stored in `%APPDATA%\Freefall\keys.dpapi.json`, encrypted with Windows **DPAPI** (CurrentUser scope) — only the current Windows user can decrypt them. Plaintext goes only into this process's environment variables when a task starts; never into logs or command lines.
+
+**Note**: text-only models such as `deepseek-chat` cannot see images and fail at screen planning; for a screen agent pick a vision model (e.g. `dashscope:qwen-vl-max`, `zhipu:glm-4v-plus`, `moonshot:kimi-latest`, `siliconflow:Qwen/Qwen2.5-VL-72B-Instruct`) or point `openai-compatible` at your own gateway.
+
+Settings live in `%APPDATA%\Freefall\settings.json`; run logs (JSONL + screenshot frame summaries) in `%APPDATA%\Freefall\runs\`; panel crash stacks in `%APPDATA%\Freefall\panel.log`.
+
+## Windows agent backend (`freefall win`)
+
+`freefall win <command>` is a Windows backend made for LLM agents: it observes per window (not the whole screen), reads a UI Automation element tree with stable `rid`s, acts on elements without moving the pointer, and falls back to real input only when needed. Every command prints one JSON line.
+
+```powershell
+.venv\Scripts\python.exe -m freefall.cli win windows
+.venv\Scripts\python.exe -m freefall.cli win observe --window notepad --out shot.jpg
+.venv\Scripts\python.exe -m freefall.cli win act --window notepad --rid 42.9310088 --action set_value --text "hello"
+.venv\Scripts\python.exe -m freefall.cli win wait --window notepad --name "applied hello" --timeout 5
+```
+
+Commands: `windows` / `info` / `shot` / `tree` / `observe` / `act` / `click` / `type` / `key` / `focus` / `wait` / `serve` (a long-lived JSON-over-stdio service). Actions, arguments and known limits are in [WINDOWS-AGENT.md](WINDOWS-AGENT.md).
+
+## Command line
+
+```powershell
+.venv\Scripts\python.exe -m freefall.cli doctor
+.venv\Scripts\python.exe -m freefall.cli run --provider fake:demo --decider local --text "show me a dry run"
+.venv\Scripts\python.exe -m freefall.cli run --live --yes-live --provider openai:<model> --text "..."
+.venv\Scripts\python.exe -m freefall.cli serve
+.venv\Scripts\python.exe -m freefall.cli mcp --http 127.0.0.1:8766
+```
+
+The package installs in editable mode into `.venv`; you can also call `.venv\Scripts\freefall.exe` directly (or run `freefall` after activating the venv).
+
+## Differences from the macOS edition
+
+What the Windows edition has: desktop panel, tray, global hotkey, Dry-run / Live, Esc×2 stop, voice input (microphone), and the full brain (model overrides, safety gate, instant commands, the `freefall mcp` MCP server, the `freefall serve` local WebSocket server, `replay` / `bench`, etc.).
+
+What the macOS edition has and Windows does not yet:
+
+| Feature | Windows now |
+|---|---|
+| Background (UI Automation actions in the background, pointer untouched) | The Rust client in `clients/windows` can read/write UIA, but capture / input are unfinished; the panel has no such mode |
+| Guide mode, on-screen companion cursor overlay | No |
+| Private mode (capture one app only) | No (whole-screen capture) |
+| Live mode (Gemini Live / OpenAI Realtime) | Implemented in the brain, not wired to the Windows panel |
+| ChatGPT plan (Codex CLI) | Refused on Windows: missing native file ownership check |
+| Hold ⌃Space to talk | Currently you tick a box and it keeps listening; not push-to-talk |
+| Signed installer (MSI) | No; scripts + a PyInstaller folder only |
+
+## Safety and privacy
+
+- **Whole-screen capture**: the Windows panel currently captures the whole screen (there is no macOS Private mode), so while it runs it sends your screen, your request text and the app's element text to the model provider you picked in Settings.
+- **Dry-run first, then Live**: Dry-run injects nothing; Live asks before its first run, pressing Esc twice within one second stops everything, and Stop cancels the task and releases held keys.
+- **Keys**: stored only in `%APPDATA%\Freefall\keys.dpapi.json`, encrypted with DPAPI; plaintext goes only into the environment of the process that starts the task, never logs or command lines.
+- **Password fields are never read**: UI Automation skips password fields (`password: true`).
+- **No telemetry**: timing logs stay on this machine under `%APPDATA%\Freefall\runs\`; screen frames go only to the provider you choose, and a local model keeps everything local.
+- **MCP stays local**: `mcp --http` binds to `127.0.0.1` and requires a bearer token.
+
+## Tests
+
+The Windows-related tests (after installing the dev dependencies):
+
+```powershell
+.venv\Scripts\python.exe -m pytest -q tests\test_win_agent.py tests\test_win_speech.py tests\test_windows_control.py tests\test_windows_desktop.py tests\test_windows_display.py tests\test_windows_hook.py tests\test_windows_input.py tests\test_windows_policy.py
+```
+
+A number of the remaining Python tests make macOS-only assumptions (POSIX permission bits, `/tmp`, Swift FixtureApp, `cmd` shortcut mapping, etc.) and still fail on Windows; they do not affect using the Windows edition.
+
+## Layout
+
+```
+windows/
+  freefall_win/
+    app.py          panel window (tkinter) + tray + hotkey + settings dialog
+    runner.py       runs freefall.cli._run_async in-process on a worker thread (cancel = clean stop)
+    settings.py     settings.json + DPAPI key storage
+    hotkey.py       WH_KEYBOARD_LL listening for Ctrl+Alt+Space
+    diagnostics.py  crash stacks to %APPDATA%\Freefall\panel.log
+  run_freefall.pyw  start from source
+  install.ps1       create the venv, install dependencies, add shortcuts
+  build.ps1         PyInstaller build of Freefall.exe
+  Freefall.cmd      double-click launcher
+  assets/           icons (freefall.ico / freefall-tray.png)
+src/freefall/       the Freefall brain (cross-platform)
+  win/              Windows agent backend: windows.py / screen.py / uia.py / input.py / cli.py
+app/                macOS Swift app (upstream; not used on Windows)
+clients/            Windows / Linux Rust clients (experimental)
+```
+
+## License
+
+MIT. See [LICENSE](LICENSE).
+
+Based on [walidboulanouar/freefall](https://github.com/walidboulanouar/freefall) (MIT). The optional upstream pointer lane talks to [Dexter-1 0.8B](https://huggingface.co/SteelmanLabs/Dexter-1-0.8B) by Steelman Labs (Apache 2.0); it is not bundled here.
