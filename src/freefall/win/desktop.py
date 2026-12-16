@@ -14,12 +14,16 @@ batches go through the same safety gate and executor as a planned task.
 from __future__ import annotations
 
 import asyncio
+import io
+import math
 import queue
 import sys
 import threading
+import time
+from uuid import uuid4
 from typing import Any, Callable
 
-from PIL import Image
+from PIL import Image, ImageChops, ImageStat
 
 from .. import instant
 from ..act.executor import INPUT_VERBS, ExecResult, Executor
@@ -32,7 +36,8 @@ from ..capture.displays import cursor_position, pick_display
 from ..capture.gate import ChangeGate, downscale
 from ..capture.ring import FrameRing
 from ..clock import SessionClock
-from ..commands import GUIDE_VERBS, SHOW_VERBS, Command
+from ..commands import ELEMENT_VERBS, GUIDE_VERBS, SHOW_VERBS, Command
+from ..elements import ElementTable
 from ..decide import get_decider
 from ..providers import get_provider
 from ..providers._http import aclose_all
@@ -92,6 +97,12 @@ class WindowCaptureBackend:
         if window is None:
             raise LookupError(f"target window {self.hwnd} is gone")
         image, used = window_image(window, source="print")
+        if self._snapshot is not None:
+            current = from_hwnd(self.hwnd)
+            if current is None or (current.pid, current.ax_root, current.rect) != (
+                window.pid, window.ax_root, window.rect,
+            ):
+                raise OSError("Private window changed during PrintWindow; waiting for a fresh capture")
         self.last_source = used
         return downscale(image, max_edge) if max_edge else image
 
@@ -106,20 +117,32 @@ class PrivateDriveBackend:
 
         self.s = session
         self.inner = WindowsBackend()
+        self.display = None
 
     def post(self, e) -> None:
         import time
 
-        from .windows import foreground_window as fg
+        from .windows import foreground_window as fg, window_at
+
+        if e.kind == "key_up" or (e.kind == "mouse_up" and e.x is None):
+            self.inner.post(e)
+            return
 
         target = self.s.target_window()
-        if target is None:
+        if target is None or target.minimized or window_geometry(target) != self.display:
             raise OSError("the Private target window is gone")
         current = fg()
         if current is None or current.hwnd != target.hwnd:
             if not focus_window(target):
                 raise OSError("could not bring the target window to the foreground")
             time.sleep(0.02)
+        current = fg()
+        if current is None or current.hwnd != target.hwnd or current.rect != target.rect:
+            raise OSError("the Private target moved or lost focus; capture it again")
+        if e.x is not None and e.y is not None:
+            hit = window_at(math.floor(e.x), math.floor(e.y))
+            if hit is None or hit.hwnd != target.hwnd:
+                raise OSError("the Private input point is outside the target window")
         self.inner.post(e)
 
 
@@ -220,6 +243,19 @@ class DesktopExecutor(Executor):
                 return ExecResult(cmd, error="guide_mode: Guide never acts")
             # say/done/note/task/wait stay legal in Guide (no input side effects).
             return await super().execute(cmd, frame)
+        if self.killswitch.stopped:
+            return ExecResult(cmd, error="stopped by kill switch")
+        if self.s.private and self.mode in ("background", "drive") and cmd.verb in INPUT_VERBS | ELEMENT_VERBS:
+            target = self.s.target_window()
+            if target is None or target.minimized or window_geometry(target) != frame.display:
+                return ExecResult(cmd, error="Private window changed; wait for a fresh capture")
+            if self.s.capturer is not None and self.s.capturer.last_error:
+                return ExecResult(cmd, error=f"Private capture unavailable: {self.s.capturer.last_error}")
+        if cmd.verb in ELEMENT_VERBS:
+            if self.mode == "dry-run":
+                return ExecResult(cmd, posted_t=self.s.clock.now())
+            if self.mode == "background":
+                return self.s.execute_element(cmd)
         if self.mode == "background" and cmd.verb == "click":
             a = cmd.args
             if a.get("button", "left") == "left" and a.get("count", 1) == 1 and "x" in a:
@@ -232,7 +268,7 @@ class DesktopExecutor(Executor):
                         used = None
                         if x0 <= gx < x0 + ww and y0 <= gy < y0 + hh:
                             used = uia.act_at(
-                                gx, gy, pid=target.pid,
+                                math.floor(gx), math.floor(gy), pid=target.pid,
                                 actions=("invoke", "toggle", "select", "expand"),
                                 root_hwnd=target.ax_root or target.hwnd,
                             )
@@ -246,7 +282,16 @@ class DesktopExecutor(Executor):
             if target is None or not focus_window(target):
                 return ExecResult(cmd, error="could not bring the target window to the foreground")
             await asyncio.sleep(0.02)
-        res = await super().execute(cmd, frame)
+            if isinstance(self.backend, PrivateDriveBackend):
+                self.backend.display = frame.display
+        before_target = self.s.target_window() if self.mode == "background" else None
+        before_frame = self.s.ring.newest() or frame
+        try:
+            res = await super().execute(cmd, frame)
+        except OSError as exc:
+            return ExecResult(cmd, error=str(exc))
+        if self.mode == "background" and res.injected and cmd.verb in {"press", "click", "double", "type", "drag", "scroll"}:
+            await self.s.report_background_feedback(before_frame, res.posted_t, before_target)
         if res.error is None and cmd.verb == "scroll":
             self.s.last_scroll = (self.s.clock.now(), cmd.args["dx"], cmd.args["dy"])
         if res.error is None and self.show_cursor and self.overlay is not None:
@@ -255,6 +300,26 @@ class DesktopExecutor(Executor):
                 self._overlay({"kind": "point", "x": pt[0], "y": pt[1],
                                "label": OVERLAY_LABEL.get(cmd.verb, ""), "ttl": 1.2})
         return res
+
+
+class WindowsElementTables:
+    def __init__(self, session):
+        self.session = session
+        self.current: ElementTable | None = None
+
+    def for_frame(self, width, height):
+        table = self.current
+        return table if table is not None and table.fits(width, height) else None
+
+    async def wait_for(self, seq, width, height, timeout=0.3):
+        frame = self.session.ring.newest()
+        if frame is None or frame.seq != seq:
+            self.current = None
+            return None
+        rows = await self.session.ax_query(frame)
+        elements = {i: row for i, row in enumerate(rows or (), 1) if row["rid"]}
+        self.current = ElementTable(uuid4().hex, seq, width, height, elements) if elements else None
+        return self.current
 
 
 class LiveAudio:
@@ -272,6 +337,7 @@ class LiveAudio:
         self._q: "queue.Queue[bytes]" = queue.Queue(maxsize=400)
         self._loop = None
         self._pump: threading.Thread | None = None
+        self._suppress_mic_until = 0.0
 
     def start(self, agent, loop) -> str | None:
         try:
@@ -284,7 +350,7 @@ class LiveAudio:
         for rate in (24000, 48000, 16000):
             try:
                 def mic_cb(indata, frames, t, status, _rate=rate):
-                    if self._stop.is_set():
+                    if self._stop.is_set() or time.monotonic() < self._suppress_mic_until:
                         return
                     pcm = bytes(indata)
                     if _rate != self.TARGET_RATE:
@@ -303,6 +369,7 @@ class LiveAudio:
                 break
             except Exception as exc:
                 last = exc
+                self._close_stream(self._in)
                 self._in = None
         if self._in is None:
             self.error = f"microphone unavailable: {last}"
@@ -312,11 +379,14 @@ class LiveAudio:
             self._pump = threading.Thread(target=self._play_loop, name="freefall-live-audio", daemon=True)
             self._pump.start()
         except Exception as exc:
+            self._close_stream(self._out)
             self._out = None
             self.error = (self.error + "; " if self.error else "") + f"speaker unavailable: {exc}"
         return self.error
 
     def _feed(self, pcm: bytes) -> None:
+        if self._stop.is_set() or time.monotonic() < self._suppress_mic_until:
+            return
         agent = self.s.live
         if agent is not None:
             agent.feed_audio(pcm)
@@ -337,7 +407,10 @@ class LiveAudio:
                 continue
             try:
                 if self._out is not None:
+                    duration = len(chunk) / (2 * self.TARGET_RATE)
+                    self._suppress_mic_until = time.monotonic() + duration + 0.15
                     self._out.write(chunk)
+                    self._suppress_mic_until = max(self._suppress_mic_until, time.monotonic() + 0.15)
             except Exception as exc:
                 self.error = f"speaker: {exc}"
                 return
@@ -347,11 +420,22 @@ class LiveAudio:
         for stream in (self._in, self._out):
             if stream is not None:
                 try:
-                    stream.stop()
-                    stream.close()
+                    stream.abort()
                 except Exception:
                     pass
+        if self._pump is not None:
+            self._pump.join(timeout=1.0)
+        for stream in (self._in, self._out):
+            self._close_stream(stream)
         self._in = self._out = None
+
+    @staticmethod
+    def _close_stream(stream) -> None:
+        if stream is not None:
+            try:
+                stream.close()
+            except Exception:
+                pass
 
 
 class DesktopSession:
@@ -368,7 +452,9 @@ class DesktopSession:
         confirm: Callable[[object, object], bool] | None = None,
         on_event: Callable[[str, dict], None] | None = None,
         instant_state: dict | None = None,
+        printer: Callable[[str], None] = print,
     ):
+        self._printer = printer
         self.cfg = cfg
         self.mode = normalize_mode(mode)
         self.private = bool(private)
@@ -392,6 +478,8 @@ class DesktopSession:
         self.live = None
         self.live_audio: LiveAudio | None = None
         self.job = None
+        self._live_action: asyncio.Task | None = None
+        self._emergency_stop = threading.Event()
         self.current: int | None = None
         self.serial = 0
         self.cmd_id = ""
@@ -405,13 +493,21 @@ class DesktopSession:
         self._fresh_after: float | None = None
         self.guide_history: list[tuple[str, str]] = self.instant_state.setdefault("guide_history", [])
         self.uia_actions = 0
+        self._elements = WindowsElementTables(self)
+        self._uia_read = None
+        self._uia_read_key = None
+        self._uia_cache = None
         self.last_result: RunResult | None = None
 
     # ------------------------------------------------------------- targets
     def target_window(self) -> Window | None:
         if self.target_hwnd is None:
             return None
-        return from_hwnd(self.target_hwnd)
+        window = from_hwnd(self.target_hwnd)
+        if window is not None and self._target is not None:
+            if (window.pid, window.ax_root) != (self._target.pid, self._target.ax_root):
+                return None
+        return window
 
     def _window_display(self) -> DisplayGeometry:
         # Remember the exact window snapshot: WindowCaptureBackend prints this
@@ -423,7 +519,7 @@ class DesktopSession:
     def _resolve_target(self) -> None:
         window = None
         if self.target_hwnd:
-            window = from_hwnd(self.target_hwnd)
+            window = self.target_window()
             if window is None:
                 raise LookupError(f"the chosen window (hwnd {self.target_hwnd}) is no longer open")
         if window is not None:
@@ -436,7 +532,53 @@ class DesktopSession:
 
     def note_uia(self, action: str) -> None:
         self.uia_actions += 1
-        print(f"  background: UI Automation {action}")
+        self._uia_cache = None
+        self._printer(f"  background: UI Automation {action}")
+
+    @staticmethod
+    def _target_pixels(frame: Frame, rect):
+        m = Mapping.for_frame(frame)
+        x, y, w, h = rect
+        scale_x, scale_y = m.shot_w / m.width_pt, m.shot_h / m.height_pt
+        bounds = (
+            max(0, math.floor((x - m.origin_x) * scale_x)),
+            max(0, math.floor((y - m.origin_y) * scale_y)),
+            min(frame.width, math.ceil((x + w - m.origin_x) * scale_x)),
+            min(frame.height, math.ceil((y + h - m.origin_y) * scale_y)),
+        )
+        if bounds[0] >= bounds[2] or bounds[1] >= bounds[3]:
+            return None
+        with Image.open(io.BytesIO(frame.jpeg)) as image:
+            return image.crop(bounds).convert("L").resize((96, 96))
+
+    async def report_background_feedback(self, frame: Frame, posted_t: float, target: Window | None) -> None:
+        try:
+            baseline = await asyncio.to_thread(self._target_pixels, frame, target.rect) if target else None
+            if baseline is not None:
+                deadline = time.monotonic() + self.cfg.app_response_timeout_s
+                while time.monotonic() < deadline:
+                    sample = await self.ring.wait_for(
+                        lambda f: f.t > posted_t and f.display == frame.display,
+                        max(0.0, deadline - time.monotonic()),
+                    )
+                    current = self.target_window()
+                    if sample is None or current is None or current.rect != target.rect:
+                        break
+                    posted_t = sample.t
+                    pixels = await asyncio.to_thread(self._target_pixels, sample, target.rect)
+                    if pixels is not None and ImageStat.Stat(ImageChops.difference(baseline, pixels)).mean[0] > 2:
+                        return
+        except (OSError, ValueError):
+            pass
+        self._printer("  background: no target-window change confirmed; switch to Drive if input did not take effect")
+
+    def _on_emergency_stop(self) -> None:
+        self._emergency_stop.set()
+        self.killswitch.trigger("Esc pressed twice")
+        self._printer("KILL SWITCH: Esc x2, stopping")
+
+    def _live_emergency_stopped(self) -> bool:
+        return self._emergency_stop.is_set() or self.killswitch.reason == "Esc pressed twice"
 
     @staticmethod
     def _scripted(spec: str | None) -> bool:
@@ -449,7 +591,7 @@ class DesktopSession:
         )
 
     # ------------------------------------------------------------- UIA tree
-    async def ax_query(self) -> list[dict] | None:
+    async def ax_query(self, frame: Frame | None = None) -> list[dict] | None:
         """UI Automation elements of the target window as Resolver candidates.
 
         Used by the live agent to resolve spoken targets ("the search field")
@@ -459,16 +601,17 @@ class DesktopSession:
         if sys.platform != "win32" or self.executor is None:
             return None
         try:
-            uia = self.executor._uia()
-            if uia is None:
-                return None
-            target = self.target_window() or foreground_window()
+            target = self.target_window() if self.target_hwnd else (
+                None if self.private or self.mode == "background" else foreground_window()
+            )
             if target is None:
                 return None
-            frame = self.ring.newest()
+            frame = frame or self.ring.newest()
             if frame is None:
                 return None
-            elements = uia.elements(target, max_elements=120)
+            elements = await self._uia_snapshot(target, frame)
+            if elements is None:
+                return None
         except Exception:
             return None
         m = Mapping.for_frame(frame)
@@ -477,17 +620,73 @@ class DesktopSession:
         sx, sy = frame.width / m.width_pt, frame.height / m.height_pt
         out: list[dict] = []
         for el in elements:
-            x = (target.rect[0] + el.rect[0] - m.origin_x) * sx
-            y = (target.rect[1] + el.rect[1] - m.origin_y) * sy
-            w, h = el.rect[2] * sx, el.rect[3] * sy
-            if w <= 0 or h <= 0:
+            x = (target.rect[0] + el["rect"][0] - m.origin_x) * sx
+            y = (target.rect[1] + el["rect"][1] - m.origin_y) * sy
+            w, h = el["rect"][2] * sx, el["rect"][3] * sy
+            if w <= 0 or h <= 0 or not (0 <= x + w / 2 < frame.width and 0 <= y + h / 2 < frame.height):
                 continue
             out.append({
-                "title": el.name, "label": el.name, "placeholder": el.aid, "id": el.aid,
-                "value": el.value, "role": _AX_ROLE.get(el.role, "AXGroup"),
+                "title": el["name"], "label": el["name"], "placeholder": el["aid"], "id": el["aid"],
+                "value": el["value"], "role": _AX_ROLE.get(el["role"], "AXGroup"),
+                "rid": el["rid"], "enabled": el["enabled"], "password": el["password"],
+                "target": (target.hwnd, target.pid, target.ax_root, target.rect),
                 "x": round(x, 1), "y": round(y, 1), "w": round(w, 1), "h": round(h, 1),
             })
         return out
+
+    async def _uia_snapshot(self, target: Window, frame: Frame):
+        key = (target.hwnd, target.pid, target.ax_root, target.rect, frame.display, frame.width, frame.height)
+        cache = self._uia_cache
+        if cache is not None and cache[0] == key and time.monotonic() - cache[1] < 0.25:
+            return cache[2]
+        if self._uia_read is None or self._uia_read.done():
+            self._uia_read_key = key
+            self._uia_read = asyncio.create_task(asyncio.to_thread(self._read_elements, target))
+        if self._uia_read_key != key:
+            return None
+        elements = await asyncio.wait_for(asyncio.shield(self._uia_read), timeout=0.5)
+        current = self.target_window() if self.target_hwnd else foreground_window()
+        if current is None or (current.hwnd, current.pid, current.ax_root, current.rect) != key[:4]:
+            return None
+        self._uia_cache = (key, time.monotonic(), elements)
+        return elements
+
+    @staticmethod
+    def _read_elements(target):
+        from .uia import automation
+
+        return [element.to_dict() for element in automation().elements(target, max_elements=120)]
+
+    def execute_element(self, cmd: Command) -> ExecResult:
+        table = self._elements.current
+        row = table.get(cmd.args["el"]) if table is not None and table.table == cmd.args["table"] else None
+        target = self.target_window()
+        if target is None or row is None or row["target"] != (target.hwnd, target.pid, target.ax_root, target.rect):
+            return ExecResult(cmd, error="element table is stale; observe the target window again")
+        if self.killswitch.stopped:
+            return ExecResult(cmd, error="stopped by kill switch")
+        uia = self.executor._uia()
+        if uia is None:
+            return ExecResult(cmd, error="UI Automation unavailable")
+        actions = {"el_press": ("invoke", "toggle", "select", "expand"), "el_type": ("set_value",)}
+        try:
+            matches = [el for el in uia.elements(target, max_elements=120) if el.rid == row["rid"]]
+            if len(matches) != 1:
+                raise ValueError("element identity changed")
+            element = matches[0]
+            if not element.enabled or element.offscreen or element.password or element.name != row["title"]:
+                raise ValueError("element is unavailable or changed")
+            action = next((name for name in actions.get(cmd.verb, ()) if name in element.actions), None)
+            if action is None:
+                raise ValueError("the element does not support this background action")
+            current = self.target_window()
+            if self.killswitch.stopped or current is None or current.rect != target.rect:
+                raise ValueError("target changed or input was stopped")
+            used = uia.act(element, action, cmd.args.get("text"))
+        except Exception as exc:
+            return ExecResult(cmd, error=str(exc))
+        self.note_uia(used)
+        return ExecResult(cmd, posted_t=self.clock.now(), injected=True)
 
     # --------------------------------------------------------------- start
     async def open(self) -> None:
@@ -543,23 +742,29 @@ class DesktopSession:
 
             self.monitor = UserInputMonitor(
                 self.killswitch, on_user_input=None,
-                on_kill=lambda: print("KILL SWITCH: Esc x2, stopping"),
+                on_kill=self._on_emergency_stop,
             ).start()
             if self.monitor.error:
                 await self.close()
                 raise RuntimeError(f"refusing {self.mode} mode without the input monitor: {self.monitor.error}")
             else:
-                print("input tap on: Esc twice within 1 s stops everything")
+                self._printer("input tap on: Esc twice within 1 s stops everything")
         if self.private and target is not None:
             where = f"window {target.title!r} ({target.exe})"
         else:
             where = "the screen"
             if target is not None:
                 where += f"; target window {target.title!r} ({target.exe})"
-        print(f"capture: {self.capturer.backend.name} of {where}; mode={self.mode}" + (", private" if self.private else ""))
+        self._printer(f"capture: {self.capturer.backend.name} of {where}; mode={self.mode}" + (", private" if self.private else ""))
         self._started = True
 
     async def close(self) -> None:
+        self._uia_cache = None
+        self._elements.current = None
+        if self._uia_read is not None:
+            self._uia_read.cancel()
+            await asyncio.gather(self._uia_read, return_exceptions=True)
+            self._uia_read = None
         try:
             await self.live_stop(notify=False)
         except Exception:
@@ -633,6 +838,7 @@ class DesktopSession:
             provider=provider, decider=self.decider, ring=self.ring, executor=self.executor,
             gate=self._gate(), clock=self.clock, tasks=self.tasks, killswitch=self.killswitch,
             printer=None, cursor=cursor_position, ax_chain=None, config=self._brain_config(),
+            elements=self._elements if self.target_hwnd and self.mode != "drive" else None,
         )
         if self.mode == "guide" and self.guide_history:
             brain.hints.append("Earlier in this conversation (oldest first):\n" + "\n".join(
@@ -664,7 +870,7 @@ class DesktopSession:
         intent = instant.match(text, last_scroll=last_scroll, now=self.clock.now())
         if intent is None and self._scripted(self.cfg.provider) and not self._scripted_allowed():
             error = "the scripted provider (fake:) runs in dry-run only; pick a real model for Background or Drive"
-            print(f"error: {error}")
+            self._printer(f"error: {error}")
             return RunResult("error", error=error)
         await self.open()
         self.killswitch = KillSwitch()
@@ -672,7 +878,7 @@ class DesktopSession:
             self.executor.killswitch = self.killswitch
         if self.monitor is not None:
             self.monitor.killswitch = self.killswitch
-        print(f"task: {text}")
+        self._printer(f"task: {text}")
         if intent is not None:
             result = await self._run_instant(intent, text)
         else:
@@ -694,15 +900,15 @@ class DesktopSession:
                 self.clock.t0_mono + self.last_scroll[0], self.last_scroll[1], self.last_scroll[2])
         self.last_result = result
         if result.status == "unverified":
-            print(f"result: unverified after {result.turns} turn(s): {result.summary}" + (f" ({result.error})" if result.error else ""))
+            self._printer(f"result: unverified after {result.turns} turn(s): {result.summary}" + (f" ({result.error})" if result.error else ""))
         else:
-            print(f"result: {result.status} after {result.turns} turn(s), {result.commands} command(s)"
+            self._printer(f"result: {result.status} after {result.turns} turn(s), {result.commands} command(s)"
                   + (f": {result.summary}" if result.summary else "") + (f" [{result.error}]" if result.error else ""))
         return result
 
     async def _run_instant(self, intent, text: str) -> RunResult:
         if self.mode == "guide":
-            print("instant: Guide mode never acts; switch to Background or Drive to run it")
+            self._printer("instant: Guide mode never acts; switch to Background or Drive to run it")
             return RunResult("error", error="guide_mode: Guide mode never acts")
         frame = self.ring.newest() or await self.ring.wait_first(timeout=5.0)
         if frame is None:
@@ -717,9 +923,9 @@ class DesktopSession:
         try:
             lines = instant.plan(intent, frame.width, frame.height, pointer)
         except instant.InstantError as exc:
-            print(f"instant: {exc}")
+            self._printer(f"instant: {exc}")
             return RunResult("error", error=str(exc))
-        print("instant: " + "; ".join(lines))
+        self._printer("instant: " + "; ".join(lines))
         brain = self._raw_brain()
         try:
             await brain.raw(lines)
@@ -773,7 +979,7 @@ class DesktopSession:
             try:
                 grounder = ProviderGrounder(self.cfg.grounder, self.cfg)
             except Exception as exc:
-                print(f"live grounder unavailable: {exc}")
+                self._printer(f"live grounder unavailable: {exc}")
         resolver = Resolver(self.ax_query, grounder, self.ring.newest, chooser=self.decider)
         agent = LiveAgent(self, backend, resolver, self.decider)
         await agent.start()
@@ -781,12 +987,14 @@ class DesktopSession:
         self.live_audio = LiveAudio(self)
         audio_error = self.live_audio.start(agent, asyncio.get_running_loop())
         if audio_error:
-            print(f"live audio: {audio_error}")
+            self._printer(f"live audio: {audio_error}")
         await self.emit("live.state", on=True, provider=backend.name, fps=backend.max_fps, audio_rate=24000)
         return backend.name
 
     async def live_stop(self, notify: bool = True, *, disconnected: bool = False) -> None:
         agent, self.live = self.live, None
+        if self.job is not None or self._live_action is not None:
+            await self.stop()
         audio, self.live_audio = self.live_audio, None
         if audio is not None:
             audio.stop()
@@ -800,8 +1008,17 @@ class DesktopSession:
                 await self.emit("live.state", on=False, provider=agent.backend.name, **detail)
 
     async def live_act(self, lines: list[str]) -> list[str]:
-        if self.job and not self.job.done():
+        if self._live_emergency_stopped():
+            return ["stopped: Esc pressed twice"]
+        if self.stopping or self._live_action is not None or (self.job and not self.job.done()):
             return ["busy: a delegated task is running (task stop to cancel it)"]
+        self._live_action = asyncio.current_task()
+        try:
+            return await self._live_act(lines)
+        finally:
+            self._live_action = None
+
+    async def _live_act(self, lines: list[str]) -> list[str]:
         if self.mode == "guide":
             return ["denied: guide mode never acts"]
         backend_name = getattr(getattr(self.live, "backend", None), "name", "")
@@ -810,6 +1027,8 @@ class DesktopSession:
         await self.fresh()
         if self.ring.newest() is None and not await self.ring.wait_first(timeout=5.0):
             return ["error: no screen frame"]
+        if self._live_emergency_stopped():
+            return ["stopped: Esc pressed twice"]
         # Each live batch gets a fresh kill switch, like the server's per-brain
         # executor: one denied/failed line must not lock the rest of the live
         # session out. (A real Esc x2 still stops the current batch.)
@@ -818,6 +1037,8 @@ class DesktopSession:
             self.executor.killswitch = self.killswitch
         if self.monitor is not None:
             self.monitor.killswitch = self.killswitch
+        if self._live_emergency_stopped():
+            return ["stopped: Esc pressed twice"]
         brain = self._raw_brain()
         try:
             confirmed = await brain.raw([str(line) for line in lines])
@@ -832,6 +1053,10 @@ class DesktopSession:
     async def stop(self) -> None:
         self.stopping = True
         self._fresh_after = self.clock.now()
+        action = self._live_action
+        if action is not None and action is not asyncio.current_task():
+            action.cancel()
+            await asyncio.gather(action, return_exceptions=True)
         job, self.job = self.job, None
         if job is not None and not job.done():
             job.cancel()
@@ -846,11 +1071,18 @@ class DesktopSession:
     async def start(self, text: str, **kw):  # noqa: F811 - LiveAgent delegate entry
         if self.live is None:
             raise ValueError("start() is only available while a live session is running")
-        if self.job and not self.job.done():
+        if self._live_emergency_stopped():
+            raise ValueError("stopped: Esc pressed twice")
+        if self.stopping or self._live_action is not None or (self.job and not self.job.done()):
             raise ValueError("busy, stop the active task first")
         if self._scripted(self.cfg.provider) and not self._scripted_allowed():
             raise ValueError("the scripted provider (fake:) runs in dry-run only")
+        agent = self.live
         await self.fresh()
+        if self.live is not agent or self._live_emergency_stopped():
+            raise ValueError("stopped: live session is no longer active")
+        if self.stopping or self._live_action is not None or (self.job and not self.job.done()):
+            raise ValueError("busy, stop the active task first")
         t = self.tasks.add(text, activate=True)
         self._stopped.discard(t.id)
         self.current = t.id
@@ -863,7 +1095,7 @@ class DesktopSession:
             async with asyncio.timeout(self.cfg.max_seconds):
                 result = await brain.run(text)
             self.tasks.note((result.summary or result.status)[:500], task_id)
-            print(f"delegated task #{task_id}: {result.status} {result.summary or ''}")
+            self._printer(f"delegated task #{task_id}: {result.status} {result.summary or ''}")
         except asyncio.CancelledError:
             self._stopped.add(task_id)
             self.tasks.note("stopped", task_id)
@@ -890,15 +1122,15 @@ class DesktopSession:
                 role = "你" if data.get("role") == "user" else "鲸鲸"
                 text = str(data.get("text") or "").strip()
                 if text:
-                    print(f"live {role}: {text[-400:]}")
+                    self._printer(f"live {role}: {text[-400:]}")
         elif kind == "live.state":
             state = "on" if data.get("on") else "off"
             err = f" ({data['error']})" if data.get("error") else ""
-            print(f"live: {state} {data.get('provider', '')}{err}")
+            self._printer(f"live: {state} {data.get('provider', '')}{err}")
         elif kind == "say":
-            print(f'say: "{data.get("text", "")}"')
+            self._printer(f'say: "{data.get("text", "")}"')
         elif kind == "error":
-            print(f"error: {data.get('message') or data.get('code') or 'live error'}")
+            self._printer(f"error: {data.get('message') or data.get('code') or 'live error'}")
         elif kind in ("task.updated", "computer.safety.started", "computer.safety.finished", "clock.report", "live.activity"):
             pass
         if self.on_event is not None:

@@ -107,7 +107,7 @@ class BackgroundBackend:
         hwnd = int(w.hwnd)
         pt = wintypes.POINT(int(screen_x), int(screen_y))
         if not user32.ScreenToClient(hwnd, ctypes.byref(pt)):
-            pt = wintypes.POINT(int(screen_x) - w.rect[0], int(screen_y) - w.rect[1])
+            raise OSError("ScreenToClient failed for the target window")
         cx, cy = int(pt.x), int(pt.y)
         flags = CWP_SKIPINVISIBLE | CWP_SKIPDISABLED
         for _ in range(16):
@@ -116,7 +116,7 @@ class BackgroundBackend:
                 break
             pt2 = wintypes.POINT(int(screen_x), int(screen_y))
             if not user32.ScreenToClient(child, ctypes.byref(pt2)):
-                break
+                raise OSError("ScreenToClient failed for the target child window")
             hwnd, cx, cy = child, int(pt2.x), int(pt2.y)
         return hwnd, cx, cy
 
@@ -124,6 +124,8 @@ class BackgroundBackend:
         ok = bool(user32.PostMessageW(int(hwnd), int(msg), int(wparam), int(lparam)))
         self.posted += int(ok)
         self.dropped += int(not ok)
+        if not ok:
+            raise OSError(f"PostMessage refused message 0x{msg:04x} for window {hwnd}")
         return ok
 
     # ---------------------------------------------------------------- post
@@ -153,10 +155,10 @@ class BackgroundBackend:
                 sx, sy = self._last_screen
                 hwnd, cx, cy = self._target_at(sx, sy)
                 self._last_child = hwnd
-                self._pressed[e.button] = (hwnd, cx, cy)
                 self._post(hwnd, WM_MOUSEMOVE, 0, _lparam(cx, cy))
                 msg = _DBLCLICK[e.button] if getattr(e, "click_state", 1) > 1 else down
                 self._post(hwnd, msg, mk, _lparam(cx, cy))
+                self._pressed[e.button] = (hwnd, cx, cy)
                 return
             # mouse_up: always the control that got the down message, even if
             # the pointer is outside the window now or the window moved. Never
@@ -169,7 +171,6 @@ class BackgroundBackend:
                     pt = wintypes.POINT(int(e.x), int(e.y))
                     if user32.ScreenToClient(hwnd, ctypes.byref(pt)):
                         cx, cy = int(pt.x), int(pt.y)
-                self._post(hwnd, WM_MOUSEMOVE, 0, _lparam(cx, cy))
                 self._post(hwnd, up, 0, _lparam(cx, cy))
                 return
             if e.x is not None and e.y is not None:
@@ -214,7 +215,13 @@ class BackgroundBackend:
             if not hwnd:
                 hwnd = focused_child(w)
             if e.kind == "unicode":
-                self.posted += background_text(hwnd, e.text or "")
+                content = e.text or ""
+                sent = background_text(hwnd, content)
+                expected = len(content.encode("utf-16-le")) // 2
+                self.posted += sent
+                self.dropped += expected - sent
+                if sent != expected:
+                    raise OSError(f"PostMessage accepted only {sent} of {expected} text units")
                 return
             from ..act.windows import VK_NAMES
 

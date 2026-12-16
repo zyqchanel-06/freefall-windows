@@ -19,6 +19,7 @@ from freefall.types import DisplayGeometry, Frame
 from freefall.win.desktop import (
     DesktopExecutor,
     DesktopSession,
+    LiveAudio,
     WindowCaptureBackend,
     normalize_mode,
     window_geometry,
@@ -50,6 +51,109 @@ def make_session(mode: str, sink=None) -> DesktopSession:
     s.decider = LocalDecider()
     s.executor = DesktopExecutor(s, DryRunBackend(), mode=s.mode, overlay=sink)
     return s
+
+
+def test_ax_query_does_not_read_foreground_when_selected_window_disappears(monkeypatch):
+    session = make_session("guide")
+    session.private = True
+    session.target_hwnd = 1
+    monkeypatch.setattr(session, "target_window", lambda: None)
+    queries = []
+    monkeypatch.setattr("freefall.win.desktop.foreground_window", lambda: queries.append("foreground"))
+    monkeypatch.setattr(session.executor, "_uia", lambda: object())
+
+    assert asyncio.run(session.ax_query()) is None
+    assert queries == []
+
+
+def test_selected_window_rejects_reused_handle(monkeypatch):
+    from dataclasses import replace
+
+    session = make_session("background")
+    session._target = make_window()
+    session.target_hwnd = session._target.hwnd
+    reused = replace(session._target, pid=999)
+    monkeypatch.setattr("freefall.win.desktop.from_hwnd", lambda hwnd: reused)
+
+    assert session.target_window() is None
+
+
+def test_live_batch_preserves_escape_stop():
+    session = make_session("dry")
+    session.killswitch.on_escape(1.0)
+    session.killswitch.on_escape(1.1)
+    assert "stopped" in asyncio.run(session.live_act(["click 10 10"]))[0]
+
+
+def test_background_reports_rejected_post(monkeypatch):
+    from freefall.win import background
+    from types import SimpleNamespace
+
+    backend = background.BackgroundBackend(make_window())
+    monkeypatch.setattr(background, "user32", SimpleNamespace(PostMessageW=lambda *args: False))
+    with pytest.raises(OSError, match="PostMessage"):
+        backend._post(1, background.WM_KEYDOWN, 67, 0)
+    assert backend.dropped == 1
+
+
+def test_live_audio_closes_streams_that_fail_to_start(monkeypatch):
+    from types import SimpleNamespace
+
+    streams = []
+
+    class Stream:
+        closed = False
+
+        def __init__(self, **kwargs):
+            streams.append(self)
+
+        def start(self):
+            raise OSError("device busy")
+
+        def close(self):
+            self.closed = True
+
+    monkeypatch.setitem(sys.modules, "sounddevice", SimpleNamespace(
+        RawInputStream=Stream, RawOutputStream=Stream,
+    ))
+    audio = LiveAudio(make_session("dry"))
+    assert "device busy" in audio.start(None, None)
+    assert len(streams) == 4
+    assert all(stream.closed for stream in streams)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows client coordinate mapping")
+def test_background_rejects_failed_screen_to_client(monkeypatch):
+    from freefall.win import background
+
+    monkeypatch.setattr(background.user32, "ScreenToClient", lambda *args: False)
+    monkeypatch.setattr(background.user32, "ChildWindowFromPointEx", lambda *args: 0)
+    with pytest.raises(OSError, match="ScreenToClient"):
+        background.BackgroundBackend(make_window())._target_at(20, 20)
+
+
+def test_live_batch_reserves_executor_before_waiting(monkeypatch):
+    async def run():
+        session = make_session("dry")
+        session.live = object()
+        waiting = asyncio.Event()
+        resume = asyncio.Event()
+
+        async def fresh():
+            waiting.set()
+            await resume.wait()
+
+        monkeypatch.setattr(session, "fresh", fresh)
+        batch = asyncio.create_task(session.live_act(["click 10 10"]))
+        try:
+            await asyncio.wait_for(waiting.wait(), 1)
+            with pytest.raises(ValueError, match="busy"):
+                await asyncio.wait_for(session.start("delegate"), 0.1)
+        finally:
+            batch.cancel()
+            await asyncio.gather(batch, return_exceptions=True)
+
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize("raw,expected", [
