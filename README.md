@@ -17,6 +17,7 @@ Freefall 是一个**语音 + 屏幕的电脑操作代理**：你说想做什么�
 - 详细 Windows 指南：[WINDOWS.md](WINDOWS.md)
 - Windows agent 后端：[WINDOWS-AGENT.md](WINDOWS-AGENT.md)
 - 安装包与签名：[windows/INSTALLER.md](windows/INSTALLER.md)
+- 代码签名策略与隐私：[Code signing policy](#code-signing-policy)、[PRIVACY.md](PRIVACY.md)
 
 ## 功能
 
@@ -156,3 +157,13 @@ WINDOWS-AGENT.md         freefall win 后端文档
 ## 致谢与许可
 
 基于 [walidboulanouar/freefall](https://github.com/walidboulanouar/freefall)，MIT License。本项目同样以 MIT License 发布（见 [LICENSE](LICENSE)）。
+
+## Code signing policy
+
+Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
+
+- Committers and reviewers: [zyqchanel-06](https://github.com/zyqchanel-06)
+- Approvers: [zyqchanel-06](https://github.com/zyqchanel-06)
+- Privacy policy: [PRIVACY.md](PRIVACY.md) — this program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it.
+
+SignPath Foundation onboarding is in progress; releases published before onboarding completes (including v0.1.0/v0.1.1) are signed with a local self-signed certificate.
