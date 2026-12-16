@@ -14,14 +14,16 @@ batches go through the same safety gate and executor as a planned task.
 from __future__ import annotations
 
 import asyncio
+import io
 import math
 import queue
 import sys
 import threading
+import time
 from uuid import uuid4
 from typing import Any, Callable
 
-from PIL import Image
+from PIL import Image, ImageChops, ImageStat
 
 from .. import instant
 from ..act.executor import INPUT_VERBS, ExecResult, Executor
@@ -115,20 +117,32 @@ class PrivateDriveBackend:
 
         self.s = session
         self.inner = WindowsBackend()
+        self.display = None
 
     def post(self, e) -> None:
         import time
 
-        from .windows import foreground_window as fg
+        from .windows import foreground_window as fg, window_at
+
+        if e.kind == "key_up" or (e.kind == "mouse_up" and e.x is None):
+            self.inner.post(e)
+            return
 
         target = self.s.target_window()
-        if target is None:
+        if target is None or target.minimized or window_geometry(target) != self.display:
             raise OSError("the Private target window is gone")
         current = fg()
         if current is None or current.hwnd != target.hwnd:
             if not focus_window(target):
                 raise OSError("could not bring the target window to the foreground")
             time.sleep(0.02)
+        current = fg()
+        if current is None or current.hwnd != target.hwnd or current.rect != target.rect:
+            raise OSError("the Private target moved or lost focus; capture it again")
+        if e.x is not None and e.y is not None:
+            hit = window_at(math.floor(e.x), math.floor(e.y))
+            if hit is None or hit.hwnd != target.hwnd:
+                raise OSError("the Private input point is outside the target window")
         self.inner.post(e)
 
 
@@ -268,12 +282,16 @@ class DesktopExecutor(Executor):
             if target is None or not focus_window(target):
                 return ExecResult(cmd, error="could not bring the target window to the foreground")
             await asyncio.sleep(0.02)
+            if isinstance(self.backend, PrivateDriveBackend):
+                self.backend.display = frame.display
+        before_target = self.s.target_window() if self.mode == "background" else None
+        before_frame = self.s.ring.newest() or frame
         try:
             res = await super().execute(cmd, frame)
         except OSError as exc:
             return ExecResult(cmd, error=str(exc))
         if self.mode == "background" and res.injected and cmd.verb in {"press", "click", "double", "type", "drag", "scroll"}:
-            await self.s.report_background_feedback(frame, res.posted_t)
+            await self.s.report_background_feedback(before_frame, res.posted_t, before_target)
         if res.error is None and cmd.verb == "scroll":
             self.s.last_scroll = (self.s.clock.now(), cmd.args["dx"], cmd.args["dy"])
         if res.error is None and self.show_cursor and self.overlay is not None:
@@ -319,6 +337,7 @@ class LiveAudio:
         self._q: "queue.Queue[bytes]" = queue.Queue(maxsize=400)
         self._loop = None
         self._pump: threading.Thread | None = None
+        self._suppress_mic_until = 0.0
 
     def start(self, agent, loop) -> str | None:
         try:
@@ -331,7 +350,7 @@ class LiveAudio:
         for rate in (24000, 48000, 16000):
             try:
                 def mic_cb(indata, frames, t, status, _rate=rate):
-                    if self._stop.is_set():
+                    if self._stop.is_set() or time.monotonic() < self._suppress_mic_until:
                         return
                     pcm = bytes(indata)
                     if _rate != self.TARGET_RATE:
@@ -366,6 +385,8 @@ class LiveAudio:
         return self.error
 
     def _feed(self, pcm: bytes) -> None:
+        if self._stop.is_set() or time.monotonic() < self._suppress_mic_until:
+            return
         agent = self.s.live
         if agent is not None:
             agent.feed_audio(pcm)
@@ -386,7 +407,10 @@ class LiveAudio:
                 continue
             try:
                 if self._out is not None:
+                    duration = len(chunk) / (2 * self.TARGET_RATE)
+                    self._suppress_mic_until = time.monotonic() + duration + 0.15
                     self._out.write(chunk)
+                    self._suppress_mic_until = max(self._suppress_mic_until, time.monotonic() + 0.15)
             except Exception as exc:
                 self.error = f"speaker: {exc}"
                 return
@@ -470,6 +494,9 @@ class DesktopSession:
         self.guide_history: list[tuple[str, str]] = self.instant_state.setdefault("guide_history", [])
         self.uia_actions = 0
         self._elements = WindowsElementTables(self)
+        self._uia_read = None
+        self._uia_read_key = None
+        self._uia_cache = None
         self.last_result: RunResult | None = None
 
     # ------------------------------------------------------------- targets
@@ -505,18 +532,45 @@ class DesktopSession:
 
     def note_uia(self, action: str) -> None:
         self.uia_actions += 1
+        self._uia_cache = None
         self._printer(f"  background: UI Automation {action}")
 
-    async def report_background_feedback(self, frame: Frame, posted_t: float) -> None:
-        if not self.private:
-            self._printer("  background: queued input; if the target does not respond, switch to Drive mode")
-            return
-        changed = await self.ring.wait_for(
-            lambda sample: sample.t > posted_t and sample.changed and sample.display == frame.display,
-            self.cfg.app_response_timeout_s,
+    @staticmethod
+    def _target_pixels(frame: Frame, rect):
+        m = Mapping.for_frame(frame)
+        x, y, w, h = rect
+        scale_x, scale_y = m.shot_w / m.width_pt, m.shot_h / m.height_pt
+        bounds = (
+            max(0, math.floor((x - m.origin_x) * scale_x)),
+            max(0, math.floor((y - m.origin_y) * scale_y)),
+            min(frame.width, math.ceil((x + w - m.origin_x) * scale_x)),
+            min(frame.height, math.ceil((y + h - m.origin_y) * scale_y)),
         )
-        if changed is None:
-            self._printer("  background: no target-window change observed; switch to Drive if the input did not take effect")
+        if bounds[0] >= bounds[2] or bounds[1] >= bounds[3]:
+            return None
+        with Image.open(io.BytesIO(frame.jpeg)) as image:
+            return image.crop(bounds).convert("L").resize((96, 96))
+
+    async def report_background_feedback(self, frame: Frame, posted_t: float, target: Window | None) -> None:
+        try:
+            baseline = await asyncio.to_thread(self._target_pixels, frame, target.rect) if target else None
+            if baseline is not None:
+                deadline = time.monotonic() + self.cfg.app_response_timeout_s
+                while time.monotonic() < deadline:
+                    sample = await self.ring.wait_for(
+                        lambda f: f.t > posted_t and f.display == frame.display,
+                        max(0.0, deadline - time.monotonic()),
+                    )
+                    current = self.target_window()
+                    if sample is None or current is None or current.rect != target.rect:
+                        break
+                    posted_t = sample.t
+                    pixels = await asyncio.to_thread(self._target_pixels, sample, target.rect)
+                    if pixels is not None and ImageStat.Stat(ImageChops.difference(baseline, pixels)).mean[0] > 2:
+                        return
+        except (OSError, ValueError):
+            pass
+        self._printer("  background: no target-window change confirmed; switch to Drive if input did not take effect")
 
     def _on_emergency_stop(self) -> None:
         self._emergency_stop.set()
@@ -555,7 +609,9 @@ class DesktopSession:
             frame = frame or self.ring.newest()
             if frame is None:
                 return None
-            elements = await asyncio.to_thread(self._read_elements, target)
+            elements = await self._uia_snapshot(target, frame)
+            if elements is None:
+                return None
         except Exception:
             return None
         m = Mapping.for_frame(frame)
@@ -577,6 +633,23 @@ class DesktopSession:
                 "x": round(x, 1), "y": round(y, 1), "w": round(w, 1), "h": round(h, 1),
             })
         return out
+
+    async def _uia_snapshot(self, target: Window, frame: Frame):
+        key = (target.hwnd, target.pid, target.ax_root, target.rect, frame.display, frame.width, frame.height)
+        cache = self._uia_cache
+        if cache is not None and cache[0] == key and time.monotonic() - cache[1] < 0.25:
+            return cache[2]
+        if self._uia_read is None or self._uia_read.done():
+            self._uia_read_key = key
+            self._uia_read = asyncio.create_task(asyncio.to_thread(self._read_elements, target))
+        if self._uia_read_key != key:
+            return None
+        elements = await asyncio.wait_for(asyncio.shield(self._uia_read), timeout=0.5)
+        current = self.target_window() if self.target_hwnd else foreground_window()
+        if current is None or (current.hwnd, current.pid, current.ax_root, current.rect) != key[:4]:
+            return None
+        self._uia_cache = (key, time.monotonic(), elements)
+        return elements
 
     @staticmethod
     def _read_elements(target):
@@ -686,6 +759,12 @@ class DesktopSession:
         self._started = True
 
     async def close(self) -> None:
+        self._uia_cache = None
+        self._elements.current = None
+        if self._uia_read is not None:
+            self._uia_read.cancel()
+            await asyncio.gather(self._uia_read, return_exceptions=True)
+            self._uia_read = None
         try:
             await self.live_stop(notify=False)
         except Exception:

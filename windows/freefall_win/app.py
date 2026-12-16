@@ -92,6 +92,9 @@ class FreefallApp:
         self.done: "queue.Queue[int]" = queue.Queue()
         self._voice_results: "queue.Queue[tuple[str | None, str | None]]" = queue.Queue()
         self._confirm_requests: "queue.Queue[tuple[object, object, threading.Event, dict]]" = queue.Queue()
+        self._confirm_lock = threading.Lock()
+        self._confirm_pending: set[threading.Event] = set()
+        self._confirm_closing = False
         self._suppress_save = False
         self.hotkey = GlobalHotkey().start()
         self.overlay = Overlay(root)
@@ -376,6 +379,7 @@ class FreefallApp:
             self.root.withdraw()
 
     def quit(self) -> None:
+        self._cancel_confirmations(closing=True)
         if self._ptt_recording:
             self._ptt_recording = False
             try:
@@ -409,6 +413,7 @@ class FreefallApp:
     def stop(self) -> None:
         if self.runner.running:
             self.runner.stop()
+            self._cancel_confirmations()
             self.status.set("正在停止…")
 
     def run_demo(self) -> None:
@@ -745,14 +750,27 @@ class FreefallApp:
                 pass
 
     # ------------------------------------------------------------ confirm
+    def _cancel_confirmations(self, *, closing=False) -> None:
+        with self._confirm_lock:
+            self._confirm_closing |= closing
+            for event in self._confirm_pending:
+                event.set()
+            self._confirm_pending.clear()
+
     def _confirm(self, cmd, verdict) -> bool:
         """Called from a worker thread: hand the request to the UI thread and wait."""
         event = threading.Event()
         box: dict[str, bool] = {}
-        self._confirm_requests.put((cmd, verdict, event, box))
-        if not event.wait(60):
-            return False
-        return bool(box.get("ok", False))
+        with self._confirm_lock:
+            if self._confirm_closing or self.runner.stop_requested:
+                return False
+            self._confirm_pending.add(event)
+            self._confirm_requests.put((cmd, verdict, event, box))
+        event.wait(60)
+        with self._confirm_lock:
+            pending = event in self._confirm_pending
+            self._confirm_pending.discard(event)
+            return pending and bool(box.get("ok", False))
 
     def _pump_confirm(self) -> None:
         """UI thread: show one pending safety dialog (queued by _confirm)."""
@@ -760,6 +778,9 @@ class FreefallApp:
             cmd, verdict, event, box = self._confirm_requests.get_nowait()
         except queue.Empty:
             return
+        with self._confirm_lock:
+            if event not in self._confirm_pending:
+                return
         try:
             from freefall.commands import describe_command
 

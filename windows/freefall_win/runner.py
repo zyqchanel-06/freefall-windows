@@ -97,6 +97,10 @@ class Runner:
     def is_live(self) -> bool:
         return bool(self.running and self._kind == "live")
 
+    @property
+    def stop_requested(self) -> bool:
+        return self._stop_requested.is_set()
+
     # ------------------------------------------------------------- start
     def _begin(self, kind: str, worker, req: Request) -> bool:
         with self._lock:
