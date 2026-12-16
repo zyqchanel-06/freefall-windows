@@ -16,7 +16,6 @@ runs at a time.
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import io
 import os
 import threading
@@ -137,16 +136,15 @@ class Runner:
         code = 1
         self._loop = asyncio.new_event_loop()
         asyncio.set_event_loop(self._loop)
-        with contextlib.redirect_stdout(writer), contextlib.redirect_stderr(writer):
-            task = self._loop.create_task(main)
-            self._task = task
-            if self._stop_requested.is_set():
-                task.cancel()
-            try:
-                code = self._loop.run_until_complete(task)
-            except asyncio.CancelledError:
-                writer.write("stopped by the user\n")
-                code = 130
+        task = self._loop.create_task(main)
+        self._task = task
+        if self._stop_requested.is_set():
+            task.cancel()
+        try:
+            code = self._loop.run_until_complete(task)
+        except asyncio.CancelledError:
+            writer.write("stopped by the user\n")
+            code = 130
         writer.flush()
         return code
 
@@ -210,7 +208,7 @@ class Runner:
         mode = normalize_mode(req.mode)
         session = DesktopSession(
             cfg, mode=mode, private=req.private, target_hwnd=req.target_hwnd or None,
-            overlay=self.overlay, confirm=self._confirm, instant_state=self.instant_state,
+            overlay=self.overlay, confirm=self._confirm, printer=self._on_line, instant_state=self.instant_state,
         )
         try:
             result = await session.run_task(req.text or "")
@@ -230,12 +228,12 @@ class Runner:
 
         session = DesktopSession(
             cfg, mode=req.mode, private=req.private, target_hwnd=req.target_hwnd or None,
-            overlay=self.overlay, confirm=self._confirm, on_event=on_event,
+            overlay=self.overlay, confirm=self._confirm, printer=self._on_line, on_event=on_event,
             instant_state=self.instant_state,
         )
         try:
             name = await session.start_live(provider=req.live_provider or None)
-            print(f"live: connected to {name}. Speak naturally; press Stop to end.")
+            self._on_line(f"live: connected to {name}. Speak naturally; press Stop to end.")
             await stop.wait()
         finally:
             await session.close()
@@ -264,8 +262,6 @@ class Runner:
             text=req.text,
             voice=req.voice,
             voice_file=None,
-            dry_run=not req.live,
-            live=req.live,
             yes_live=True,
             max_turns=None,
             fps=None,

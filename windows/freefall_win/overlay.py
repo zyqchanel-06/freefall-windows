@@ -301,6 +301,21 @@ class Overlay:
 
     def drain(self) -> int:
         """Apply every queued command (UI thread only). Returns how many were consumed."""
+        if self.available and self._win is not None:
+            from freefall.win.windows import virtual_screen
+
+            x, y, width, height = virtual_screen()
+            if width > 0 and height > 0 and ((x, y), (width, height)) != (self._origin, self._size):
+                try:
+                    self._clear()
+                    self._discard_window()
+                    self._build()
+                    if self._hidden:
+                        self._hide_window()
+                except Exception as exc:
+                    self.error = f"could not resize overlay: {exc}"
+                    self._discard_window()
+                    self.available = False
         consumed = 0
         while True:
             try:
