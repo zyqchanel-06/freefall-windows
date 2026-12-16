@@ -118,6 +118,7 @@ Windows 桌面版还给 Live 提供了 **UI Automation 候选表**（替代 macO
 
 ```powershell
 pwsh -ExecutionPolicy Bypass -File windows\build.ps1 -Clean
+pwsh -ExecutionPolicy Bypass -File windows\sign.ps1 -Files windows\dist\Freefall\Freefall.exe
 pwsh -ExecutionPolicy Bypass -File windows\build_msi.ps1
 pwsh -ExecutionPolicy Bypass -File windows\sign.ps1
 ```
@@ -125,6 +126,7 @@ pwsh -ExecutionPolicy Bypass -File windows\sign.ps1
 - `build.ps1` 用 PyInstaller 打包 `windows\dist\Freefall\Freefall.exe`（onedir）。
 - `build_msi.ps1` 生成 `windows\dist\Freefall-Windows-x64.msi`（按用户安装，含快捷方式；必要时自动下载 WiX 到 `windows\.tools`）。
 - `sign.ps1` 用代码签名证书签 exe 和 MSI；没有证书时创建/复用当前用户的自签证书 `CN=Freefall Local Build`。自签名只在本机受信，其他机器会显示未知发布者；真实证书用 `-PfxPath` / `-PfxPassword` 传入。详见 [windows/INSTALLER.md](windows/INSTALLER.md)。
+- `sign.ps1` 签完后若 zip 已存在会自动重压它（调用 `windows/package.ps1`），保证免安装包里是已签名的 `Freefall.exe`；`-NoZipPackage` 跳过。要 MSI 里也是已签 exe，先签 exe 再构建 MSI。
 
 ## 测试
 

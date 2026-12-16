@@ -113,9 +113,11 @@ pwsh -ExecutionPolicy Bypass -File windows\install.ps1 -Voice
 ```powershell
 # 免安装目录 + zip
 pwsh -ExecutionPolicy Bypass -File windows\build.ps1 -Clean
+# 先签 exe，让 zip 和后面的 MSI 里都是已签名 exe（自签证书或 -PfxPath / -PfxPassword）
+pwsh -ExecutionPolicy Bypass -File windows\sign.ps1 -Files windows\dist\Freefall\Freefall.exe
 # MSI（自动将 WiX 下载到 windows\.tools）
 pwsh -ExecutionPolicy Bypass -File windows\build_msi.ps1
-# 签名 exe 与 MSI（自签证书或 -PfxPath / -PfxPassword）
+# 签 MSI（同时重签 exe，并把已签名 exe 重新压进 zip；-NoZipPackage 跳过）
 pwsh -ExecutionPolicy Bypass -File windows\sign.ps1
 ```
 

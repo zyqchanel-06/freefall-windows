@@ -57,6 +57,10 @@
 .PARAMETER NoVerify
     Skip the verification step.
 
+.PARAMETER NoZipPackage
+    Skip repackaging windows\dist\Freefall-Windows-x64.zip after signing. By default,
+    when the zip exists it is rebuilt so that it contains the signed Freefall.exe.
+
 .EXAMPLE
     pwsh -File windows\sign.ps1
 .EXAMPLE
@@ -74,7 +78,8 @@ param(
     [string]$Signtool = "",
     [string]$TimestampUrl = "http://timestamp.digicert.com",
     [switch]$NoTimestamp,
-    [switch]$NoVerify
+    [switch]$NoVerify,
+    [switch]$NoZipPackage
 )
 
 $ErrorActionPreference = "Stop"
@@ -349,6 +354,15 @@ Write-Host ""
 if ($failures.Count -gt 0) {
     throw ("Signing/verification failed: " + ($failures -join "; "))
 }
+
+if (-not $NoZipPackage) {
+    $zipPath = Join-Path $distDir "Freefall-Windows-x64.zip"
+    if (Test-Path -LiteralPath $zipPath -PathType Leaf) {
+        & (Join-Path $windowsDir "package.ps1") -DistDir (Join-Path $distDir "Freefall") -OutputZip $zipPath
+        Write-Host "Repackaged: $zipPath (signed Freefall.exe included)."
+    }
+}
+
 if ($usePfx) {
     Write-Host "Done: signed $($targets.Count) file(s) with PFX $PfxPath."
 } else {

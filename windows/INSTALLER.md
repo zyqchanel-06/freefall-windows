@@ -24,6 +24,7 @@ pwsh -File windows\build.ps1
 
 # 2. 可选：先给 exe 签名，这样 MSI 里打包进去的也是已签名 exe
 pwsh -File windows\sign.ps1 -Files windows\dist\Freefall\Freefall.exe
+#    （sign.ps1 还会重压已存在的 zip，让 zip 里也是已签名 exe；-NoZipPackage 跳过）
 
 # 3. 生成 MSI（默认版本读 src\freefall\__init__.py 的 __version__）
 pwsh -File windows\build_msi.ps1
