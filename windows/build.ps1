@@ -30,12 +30,15 @@ if ($Clean) { Remove-Item -Recurse -Force (Join-Path $PSScriptRoot "build"), (Jo
     --specpath (Join-Path $PSScriptRoot "build") `
     (Join-Path $PSScriptRoot "run_freefall.pyw")
 if ($LASTEXITCODE -ne 0) { throw "PyInstaller failed." }
-$exePath = Join-Path $PSScriptRoot "dist\Freefall.exe"
+$distDir = Join-Path $PSScriptRoot "dist\Freefall"
+$exePath = Join-Path $distDir "Freefall.exe"
+$internalDir = Join-Path $distDir "_internal"
 $zipPath = Join-Path $PSScriptRoot "dist\Freefall-Windows-x64.zip"
 $tempZip = Join-Path (Split-Path -Parent $zipPath) ("Freefall-" + [guid]::NewGuid() + ".zip")
-if (!(Test-Path -LiteralPath $exePath -PathType Leaf)) { throw "Freefall.exe was not produced." }
+if (!(Test-Path -LiteralPath $exePath -PathType Leaf)) { throw "Freefall.exe was not produced at $exePath" }
+if (!(Test-Path -LiteralPath $internalDir -PathType Container)) { throw "_internal was not produced at $internalDir" }
 try {
-    Compress-Archive -LiteralPath $exePath -DestinationPath $tempZip -ErrorAction Stop
+    Compress-Archive -LiteralPath $distDir -DestinationPath $tempZip -ErrorAction Stop
     Move-Item -LiteralPath $tempZip -Destination $zipPath -Force -ErrorAction Stop
 } finally {
     if (Test-Path -LiteralPath $tempZip) { Remove-Item -LiteralPath $tempZip -Force }

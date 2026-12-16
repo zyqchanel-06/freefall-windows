@@ -51,6 +51,7 @@ class Capturer:
         # mode on Windows); a plain geometry is the whole-display case.
         display = self.display() if callable(self.display) else self.display
         img: Image.Image = self.backend.grab(display, self.max_edge)
+        self.last_error = None  # a successful grab clears the previous failure
         t1 = time.monotonic()
         self.stats["grabs"] += 1
         self.stats["grab_ms"] = round((t1 - t0) * 1000, 1)

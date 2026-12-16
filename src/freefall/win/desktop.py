@@ -625,10 +625,12 @@ class DesktopSession:
             w, h = el["rect"][2] * sx, el["rect"][3] * sy
             if w <= 0 or h <= 0 or not (0 <= x + w / 2 < frame.width and 0 <= y + h / 2 < frame.height):
                 continue
+            aid = el.get("aid") or ""
             out.append({
-                "title": el["name"], "label": el["name"], "placeholder": el["aid"], "id": el["aid"],
-                "value": el["value"], "role": _AX_ROLE.get(el["role"], "AXGroup"),
-                "rid": el["rid"], "enabled": el["enabled"], "password": el["password"],
+                "title": el.get("name", ""), "label": el.get("name", ""), "placeholder": aid, "id": aid,
+                "value": el.get("value", ""), "role": _AX_ROLE.get(el.get("role", ""), "AXGroup"),
+                "rid": el["rid"], "enabled": bool(el.get("enabled", True)),
+                "password": bool(el.get("password", False)),
                 "target": (target.hwnd, target.pid, target.ax_root, target.rect),
                 "x": round(x, 1), "y": round(y, 1), "w": round(w, 1), "h": round(h, 1),
             })
@@ -655,7 +657,16 @@ class DesktopSession:
     def _read_elements(target):
         from .uia import automation
 
-        return [element.to_dict() for element in automation().elements(target, max_elements=120)]
+        rows = []
+        for element in automation().elements(target, max_elements=120):
+            row = element.to_dict()
+            # to_dict() omits empty/False optional fields; the table rows below
+            # are consumed with direct indexing in places, so make the shape
+            # uniform here.
+            row.setdefault("aid", "")
+            row.setdefault("password", False)
+            rows.append(row)
+        return rows
 
     def execute_element(self, cmd: Command) -> ExecResult:
         table = self._elements.current
@@ -668,7 +679,11 @@ class DesktopSession:
         uia = self.executor._uia()
         if uia is None:
             return ExecResult(cmd, error="UI Automation unavailable")
-        actions = {"el_press": ("invoke", "toggle", "select", "expand"), "el_type": ("set_value",)}
+        actions = {
+            "el_press": ("invoke", "toggle", "select", "expand"),
+            "el_type": ("set_value",),
+            "el_focus": ("focus",),
+        }
         try:
             matches = [el for el in uia.elements(target, max_elements=120) if el.rid == row["rid"]]
             if len(matches) != 1:
@@ -837,7 +852,7 @@ class DesktopSession:
         brain = Brain(
             provider=provider, decider=self.decider, ring=self.ring, executor=self.executor,
             gate=self._gate(), clock=self.clock, tasks=self.tasks, killswitch=self.killswitch,
-            printer=None, cursor=cursor_position, ax_chain=None, config=self._brain_config(),
+            printer=self._printer, cursor=cursor_position, ax_chain=None, config=self._brain_config(),
             elements=self._elements if self.target_hwnd and self.mode != "drive" else None,
         )
         if self.mode == "guide" and self.guide_history:
@@ -848,7 +863,7 @@ class DesktopSession:
     def _raw_brain(self) -> SessionBrain:
         return SessionBrain(
             provider=NoModel(), decider=self.decider, ring=self.ring, executor=self.executor,
-            gate=self._gate(), clock=self.clock, tasks=self.tasks, printer=None,
+            gate=self._gate(), clock=self.clock, tasks=self.tasks, printer=self._printer,
             pointer=None, elements=None, telemetry=None, config=self._brain_config(),
         )
 

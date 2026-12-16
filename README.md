@@ -23,6 +23,7 @@ Freefall 是一个**语音 + 屏幕的电脑操作代理**：你说想做什么�
 | | |
 |---|---|
 | **四种模式** | Dry-run 只计划；后台用 UI Automation/PostMessage，指针不动；驱动是真 SendInput；Guide 只画标注绝不操作 |
+| **UIA 元素表** | 选定目标窗口后，后台/Dry-run/Guide 的规划模型能拿到编号元素表，用 `press #N` / `type #N "文本"` / `focus #N` 操作控件 |
 | **Private** | 选一个窗口，只抓、只操作它（PrintWindow，不回退整屏） |
 | **Guide + overlay** | 透明置顶、鼠标穿透的伴随光标：point / circle / arrow / highlight / clear |
 | **Live 实时语音** | Gemini Live、OpenAI Realtime（Qwen Omni 实验），持续听 + 看屏幕 + 调用工具 |
@@ -33,6 +34,14 @@ Freefall 是一个**语音 + 屏幕的电脑操作代理**：你说想做什么�
 | **安全** | 每条命令过 SafetyGate；不可逆操作需确认；Esc×2 急停；Private/Guide 硬约束 |
 | **密钥保护** | DPAPI（当前 Windows 用户）加密，`%APPDATA%\Freefall\keys.dpapi.json` |
 | **打包** | PyInstaller onedir zip + WiX MSI + 签名脚本（自签或你自己的证书） |
+
+## 最近合并的 Windows 改进（PR #1）
+
+- **后台模式接入 UI Automation 元素表**：规划模型拿到目标窗口的编号元素表后可以直接用 `press #N` / `type #N "文本"` / `focus #N` 操作控件；执行前重新读取元素并验证窗口与元素未变化，Private 窗口移动/改尺寸会拒绝动作并等待新帧。
+- **后台输入反馈**：PostMessage 被拒绝会明确报错；动作后目标窗口没有可见变化会在日志里提示「必要时切到驱动模式」。
+- **Private / Live 更稳**：Private 抓帧期间窗口变化不会产生错位帧；Live 的 Esc×2 急停保持有效，同一时间只允许一个 Live 动作或委托任务，音频流启动失败会被正确关闭。
+- **overlay 自适应**：显示器热插拔或分辨率变化时自动重建，无需重启面板。
+- **打包与 CI**：`windows\build.ps1` 自动产出 `Freefall-Windows-x64.zip`（含 `Freefall\` 目录和 `_internal`）；新增 GitHub Actions Windows 工作流（`.github/workflows/windows.yml`）在 PR 上跑 Windows 测试。
 
 ## 快速开始
 
@@ -57,7 +66,7 @@ pwsh -ExecutionPolicy Bypass -File windows\install.ps1 -Voice
 | 模式 | 抓屏 | 如何操作 | 适用 |
 |---|---|---|---|
 | **Dry-run** | 整屏，或 Private 选中的窗口 | 不注入，只显示计划 | 第一次用、试新模型 |
-| **后台** | 整屏（需要先选目标窗口；Private 时只抓该窗口） | UI Automation 模式（Invoke/Toggle/Select/Expand）+ PostMessage 输入，**不移动指针** | 不打断你当前操作；Win32 经典控件效果好 |
+| **后台** | 整屏（需要先选目标窗口；Private 时只抓该窗口） | UI Automation 元素表（`press #N` / `type #N` / `focus #N`）+ 坐标 UIA 模式 + PostMessage 输入，**不移动指针** | 不打断你当前操作；Win32 经典控件效果好 |
 | **驱动** | 整屏；Private 时只抓目标窗口并每次先聚焦它 | 真实 SendInput | 兼容性最好；会出现确认框，Esc×2 急停 |
 | **Guide** | 整屏，或 Private 窗口 | 只输出 point / circle / arrow / highlight，屏幕 overlay 显示 | 教你怎么做，绝不代你操作 |
 
@@ -120,7 +129,7 @@ pwsh -ExecutionPolicy Bypass -File windows\sign.ps1
 $env:FREEFALL_WIN_LIVE='1'; .venv\Scripts\python.exe -m pytest -q tests\test_win_desktop_live.py; Remove-Item Env:FREEFALL_WIN_LIVE
 ```
 
-上游的一部分测试依赖 macOS 专属假设（POSIX 权限位、`/tmp`、Swift FixtureApp、`cmd` 键），在 Windows 上会失败，不影响 Windows 版使用。
+上游的一部分测试依赖 macOS 专属假设（POSIX 权限位、`/tmp`、Swift FixtureApp、`cmd` 键），在 Windows 上会失败，不影响 Windows 版使用。GitHub Actions 的 Windows 工作流（`.github/workflows/windows.yml`）会在 PR 上跑 Windows 相关测试。
 
 ## 已知限制
 

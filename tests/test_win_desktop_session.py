@@ -53,6 +53,60 @@ def make_session(mode: str, sink=None) -> DesktopSession:
     return s
 
 
+def test_planner_and_raw_brains_print_through_the_session_printer():
+    session = make_session("dry-run")
+    try:
+        session.decider = LocalDecider()
+        assert session._planner_brain().print == session._printer
+        assert session._raw_brain().print == session._printer
+    finally:
+        session.tasks.close()
+
+
+def test_capturer_clears_previous_error_on_a_successful_grab():
+    from freefall.capture.capturer import Capturer
+    from freefall.capture.gate import ChangeGate
+    from freefall.capture.ring import FrameRing
+    from freefall.clock import SessionClock
+
+    class Backend:
+        name = "fake"
+
+        def grab(self, display, max_edge):
+            return Image.new("RGB", (20, 10), "white")
+
+    capturer = Capturer(
+        Backend(), DisplayGeometry(0, 0.0, 0.0, 20.0, 10.0, 1.0),
+        SessionClock(), FrameRing(), gate=ChangeGate(),
+    )
+    capturer.last_error = "old failure"
+    assert capturer.capture_once() is not None
+    assert capturer.last_error is None
+
+
+def test_ax_query_accepts_elements_without_optional_fields(monkeypatch):
+    session = make_session("dry-run")
+    window = make_window()
+    session.target_hwnd = window.hwnd
+    session._target = window
+    frame = make_frame(200, 100)
+    session.ring.push(frame)
+    rows = [{
+        "i": 1, "rid": "42.1", "role": "button", "name": "Apply", "value": "",
+        "enabled": True, "rect": [0, 0, 10, 10], "actions": ["invoke"],
+    }]
+
+    async def snapshot(target, f):
+        return rows
+
+    monkeypatch.setattr(session, "_uia_snapshot", snapshot)
+    monkeypatch.setattr(session, "target_window", lambda: window)
+    cands = asyncio.run(session.ax_query(frame))
+    assert cands and cands[0]["id"] == "" and cands[0]["password"] is False
+    assert cands[0]["role"] == "AXButton" and cands[0]["title"] == "Apply"
+    session.tasks.close()
+
+
 def test_ax_query_does_not_read_foreground_when_selected_window_disappears(monkeypatch):
     session = make_session("guide")
     session.private = True

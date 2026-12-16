@@ -11,6 +11,7 @@ Windows 版在原版 brain 的基础上补齐了桌面端功能：
 | **Private 模式**（只抓、只操作一个应用窗口） | ✅ 面板「选择应用…」 |
 | **Guide 模式 + 屏幕伴随光标 overlay**（point / circle / arrow / highlight） | ✅ |
 | **Live 实时语音**（Gemini Live / OpenAI Realtime / Qwen） | ✅ 面板「启动实时语音」 |
+| **后台元素表**（`press #N` / `type #N` / `focus #N`）+ 输入反馈 | ✅ PR #1 合并 |
 | **按住 Ctrl+Alt+空格 说话**（松开即发送） | ✅ 勾选语音后生效 |
 | **ChatGPT 计划（Codex CLI）** | ✅ Windows 文件所有权校验（见下文） |
 | **MSI 安装包 + 代码签名脚本** | ✅ 见 windows/INSTALLER.md |
@@ -42,12 +43,12 @@ pwsh -ExecutionPolicy Bypass -File windows\install.ps1 -Voice
 
 1. 输入请求（如「打开记事本，输入 hello」），选模式，点 **Go** 或回车。
 2. **Dry-run**：只规划、只显示将要执行的鼠标键盘事件，什么都不注入（默认，最安全）。
-3. **后台 · 指针不动**：先点「选择应用…」选目标窗口。鼠标点击优先交给 UI Automation 元素（Invoke / Toggle / SelectionItem / ExpandCollapse），其余输入以 PostMessage 发给窗口；真实指针不动，也不主动抢前台。
+3. **后台 · 指针不动**：先点「选择应用…」选目标窗口。规划模型会拿到该窗口的 **UI Automation 元素表**，可用 `press #N` / `type #N "文本"` / `focus #N` 直接操作控件（执行前重新读取元素并校验窗口/元素未变化，Private 窗口变化会拒绝动作并等待新帧）；坐标点击优先交给 UI Automation 元素（Invoke / Toggle / SelectionItem / ExpandCollapse），其余输入以 PostMessage 发给窗口；真实指针不动，也不主动抢前台。PostMessage 被拒绝会明确报错，动作后目标窗口没有可见变化时日志会提示改用「驱动」。
 4. **驱动 · 真鼠标键盘**：与 macOS 的 Drive 对应，真实 SendInput。运行前有确认框；运行中 **1 秒内按两次 Esc** 或点 **停止** 可中断。Private 时每个动作前先把目标窗口提到前台。
 5. **Guide · 指给你看**：模型只输出 `point` / `circle` / `arrow` / `highlight` / `clear` 等可视线索，绝不操作；屏幕上的透明伴随光标会飞过去并显示标签。支持同一面板会话内的追问（最多保留 6 轮问答）。
 6. **Private**：勾选后点「选择应用…」选一个窗口；抓屏改用 PrintWindow 只取该窗口，输入也限制在该窗口里（后台不会给别的窗口发消息，驱动会先聚焦它）。PrintWindow 拿不到画面的 GPU 窗口会直接报错，不会回退到整屏。
 7. **按住 Ctrl+Alt+空格 说话**：勾选「按住 Ctrl+Alt+空格 说话」后，按住录音、松开自动转写并发送（默认 `windows:zh-CN` 离线识别，免 key）。没勾选时这个热键仍是呼出/隐藏面板。Live 运行中热键不触发说话。
-8. **启动实时语音**：用设置里的 Live 模型持续听、看屏幕（1 fps 左右）并调用 `act / find / check / say / task` 工具；语音会从扬声器播放（建议戴耳机避免回声）。再点一次（或停止）结束。
+8. **启动实时语音**：用设置里的 Live 模型持续听、看屏幕（1 fps 左右）并调用 `act / find / check / say / task` 工具；语音会从扬声器播放（建议戴耳机避免回声）。再点一次（或停止）结束。Live 期间 **Esc×2 急停**保持有效；同一时间只允许一个 Live 动作或一个委托任务（并行请求会返回 busy）。
 9. 点窗口 × 收进托盘；托盘菜单：显示面板 / 停止任务 / 退出。
 10. 没有 API key 时可以点 **Demo**（`fake:demo` 离线脚本模型，只在 Dry-run / Guide 可用）。
 
@@ -139,7 +140,7 @@ $env:FREEFALL_WIN_LIVE='1'; .venv\Scripts\python.exe -m pytest -q tests\test_win
 
 - 后台模式依赖目标程序的窗口消息/UIA 支持；部分现代应用只认真实输入，需换「驱动」。PostMessage 投递的 Ctrl+C 之类组合键不会更新异步键态，多数应用不会按组合键处理。
 - Private 的 PrintWindow 抓不到的画面（个别 GPU 合成窗口）会报错，不静默抓整屏。
-- Guide 的 overlay 需要 Windows DWM 透明色支持（Windows 10/11 均可）；启动时按虚拟桌面铺满，显示器热插拔/改分辨率后需重启面板。
+- Guide 的 overlay 需要 Windows DWM 透明色支持（Windows 10/11 均可）；覆盖整个虚拟桌面，显示器热插拔或分辨率变化时会自动重建。
 - Live 实时语音需要麦克风；没有音频设备时仍可用文本交互。无 API key 时 Live 无法连接真实模型（测试用 `fake:fixture`）。
 - ChatGPT 计划要求本机已安装并登录 Codex CLI；Windows 上支持 .exe / .cmd / .bat 启动器。
 - MSI 为自签名构建：本机可验证签名，分发到其他机器需要用户信任证书或换真实代码签名证书。
